@@ -344,6 +344,33 @@ pub enum GspFault {
         /// What the selected layout says.
         expected: u64,
     },
+    /// 初期化の引数の `flags` に `MESSAGE_QUEUE_INIT_FLAG_ENCRYPTION` が立っている。要素は暗号化の形
+    /// （`withEncryption`）になり、この GSP はその形を話さない（`ogkm-615.78.08: gsp_init_args.h:35`、
+    /// `message_queue_cpu.c:513-535`）。
+    EncryptedQueueRefused {
+        /// 案内の `flags`。
+        flags: u64,
+    },
+    /// 要素の NVDM の型が、ここで受けられないもの（615 より前の列の GMCAPI、または RPC でも
+    /// GMCAPI でもない型）。
+    UnexpectedNvdmType {
+        /// 要素の型。
+        nvdm_type: u32,
+    },
+    /// GMCAPI の一続きが `GMCAPI_HEADER` より短いか、`size` が届いた長さを越える。
+    GmcapiMalformed {
+        /// 見出しが言う `data` の長さ（見出しが読めなければ 0）。
+        declared: u32,
+        /// 届いた長さ。
+        have: usize,
+    },
+    /// 初期化の引数の欄の幅が、読み方を持たない値。
+    InitArgFieldWidth {
+        /// RMARGS の頭からの位置。
+        off: usize,
+        /// 幅。
+        bytes: usize,
+    },
 }
 
 /// Why a region's page table could not be trusted.

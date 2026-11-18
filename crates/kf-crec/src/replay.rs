@@ -414,12 +414,9 @@ impl<'a> Replay<'a> {
                         // register drainer services it next; this replay IS the drainer, and runs
                         // it before the next record, which is the order the C (inline) produced.
                         while fsm.pending_command_doorbells() > 0 {
-                            let mut r =
+                            let r =
                                 fsm.service_one_deferred_command(&mut ram, policy.as_mut())?;
-                            report.transitions.append(&mut r.transitions);
-                            report.commands.append(&mut r.commands);
-                            report.unserviced.append(&mut r.unserviced);
-                            report.raise_status_irq |= r.raise_status_irq;
+                            report.merge(r);
                         }
                         Ok(report)
                     });

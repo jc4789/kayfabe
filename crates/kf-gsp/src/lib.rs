@@ -129,23 +129,24 @@ pub mod seq;
 pub mod sysinfo;
 
 pub use boot::{
-    CommandObserver, CommandPolicy, Deferred, EchoOk, EventDelivery, GspAbi, GspFsm,
-    InitArgsLayout, Observing, PolicyChain, QueueBinding, QueueState, RM_ALLOC_PARAMS_STATUS_AT,
+    CommandObserver, CommandPolicy, Deferred, EchoOk, EventDelivery, GmcapiEvent, GmcapiReply,
+    GspAbi, GspFsm, Observing, PolicyChain, QueueBinding, QueueState, RM_ALLOC_PARAMS_STATUS_AT,
     Reply, ReplyPatch, ServiceReport, Transition, Unserviced, stamp_alloc_status,
 };
 // ★ Re-exported, not defined here (task #121): `BootPhase` is read by the register model
 // and by the boot sequence, neither of which may depend on this crate. Every existing
 // `kf_gsp::BootPhase` path still resolves.
 pub use element::{
-    ElementLayout, IncomingRpc, MsgLen, OutgoingRpc, TransportHdr, bytes_to_elements, checksum32,
-    decode_message, encode_message, max_elements, peek_elem_count, peek_len,
+    ElementLayout, Frame, FrameKind, IncomingGmcapi, IncomingRpc, MsgLen, OutgoingRpc,
+    TransportHdr, bytes_to_elements, checksum32, decode_frame, decode_message, encode_gmcapi,
+    encode_message, max_elements, peek_elem_count, peek_len, seen_mark,
 };
 pub use fault::{GspFault, LayoutError, RamRefused, RegionError, RxLinkCode};
 pub use kf_arch::gsp::BootPhase;
 pub use ram::{GuestRam, RegionMap};
 pub use refusal::{RefusalLedger, RefusalRow};
 pub use ring::{
-    MsgCount, MsgqAbi, MsgqGeometry, RX_HEADER_BYTES, RxCursor, Slot, TxCursor, TxHeader,
+    MsgCount, MsgqAbi, MsgqGeometry, RingCounting, RxCursor, Slot, TxCursor, TxHeader,
     available_elements, free_elements, rx_link_check,
 };
 pub use rpc::{Disposition, FunctionCodes, RpcAbi, RpcCommand, RpcFunction};

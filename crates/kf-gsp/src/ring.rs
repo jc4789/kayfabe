@@ -14,67 +14,144 @@
 //! from one extra `#include` line in its 580 prologue, so **every `msgq.c` line cited
 //! below is one higher at 580**; both numbers are given anyway, per the plan's §0.1 rule 2.
 //! `msgq.h` and `msgq_priv.h` are byte-identical *and* line-identical at the two tags —
-//! only their path differs. There is no version seam anywhere in this library, which is
-//! why nothing here is version-keyed.
+//! only their path differs.
+//!
+//! ★ 615 で `msgq` は版 2.0 になった（`ogkm-615.78.08: src/nvidia/inc/libraries/msgq/msgq_priv.h:31-120`、
+//! `src/nvidia/src/libraries/msgq/msgq.c`）。見出しは `versionMajor`・`versionMinor`・`size`・
+//! `msgSize`・`msgCount`・`entryOff`・`reserved[3]` になり、読み書きの位置は見出しから GPU の
+//! register へ移り、増え続ける数になった。この違いは [`MsgqAbi::wire`]（測った表の
+//! `msgqTxHeader`・`msgqRxHeader`・`gsp_msgq_consts`）と [`RingCounting`] が持ち、この部品の
+//! 手順は一つのまま。
 //!
 //! The library carries no HAL and no `_IMPL`: every function is `sysSHARED_CODE`, one
-//! implementation for all chips and for the RISC-V side as well, at both tags.
+//! implementation for all chips and for the RISC-V side as well.
 //!
 //! ## Rule GSP-P1 — derive, don't declare
 //!
-//! **Every ring parameter is read out of the header the guest itself wrote.**
-//! `msgqTxCreate` publishes `version, size, msgSize, msgCount, writePtr, flags, rxHdrOff,
-//! entryOff` (`ogkm-610: msgq.c:236-251, 284-306`, `ogkm-580: :237-252, 285-307`), so
-//! `RM_PAGE_SIZE`, `0x40000`, `msgCount = 63` and the `rxHdrOff = 0x20` the C artifact
-//! hard-codes (`C:3358`) are all **derivable**, and none of them is a constant in this
-//! crate. What cannot be derived —
-//! `MSGQ_VERSION`, `MSGQ_MSG_SIZE_MIN`, the `MSGQ_FLAGS_SWAP_RX` bit — is Axis A and
-//! arrives in a [`MsgqAbi`] value.
-//!
-//! ## The one layout fact this module does assume, and its three witnesses
-//!
-//! [`TxHeader`] is eight little-endian `u32`s in a fixed order. That order is identical
-//! in every available tree — `ogkm-610: src/nvidia/inc/libraries/msgq/msgq_priv.h:48-59`
-//! and `ogkm-580: src/common/shared/msgq/inc/msgq/msgq_priv.h:48-59` are the **same file
-//! byte-for-byte**, and nouveau's independent client publishes the same fields at the same
-//! places for r535 (`nv: r535/gsp.c:1164-1172`) — so it is treated as *topology*, not as a
-//! versioned layout. `TxHeader::BYTES` and `RX_HEADER_BYTES` are consequences of that
-//! shape, not transcribed constants.
+//! **Every ring parameter is read out of the header the guest itself wrote**
+//! (`ogkm-610: msgq.c:236-251, 284-306`, `ogkm-580: :237-252, 285-307`,
+//! `ogkm-615.78.08: msgq.c:80-180`), so `RM_PAGE_SIZE`, `0x40000` and `msgCount` are all
+//! **derivable**, and none of them is a constant in this crate. What cannot be derived — the
+//! header's shape, the version, `MSGQ_MSG_SIZE_MIN`, the `MSGQ_FLAGS_SWAP_RX` bit — is Axis A
+//! and arrives in a [`MsgqAbi`] value.
 
 use crate::fault::{GspFault, RxLinkCode};
 use crate::ram::{GuestRam, RegionMap};
 use core::num::NonZeroU32;
+use kf_abi::versions::{MsgqPointerWire, MsgqWire};
 
 /// The Axis-A constants `msgq` needs that the guest does **not** declare anywhere.
 ///
-/// Three numbers, each from a driver header rather than from a chip:
-/// `MSGQ_VERSION = 0`, `MSGQ_MSG_SIZE_MIN = 16`, `MSGQ_FLAGS_SWAP_RX = 1`
-/// (`ogkm-610: src/nvidia/inc/libraries/msgq/msgq_priv.h:37-38` =
-/// `ogkm-580: src/common/shared/msgq/inc/msgq/msgq_priv.h:37-38`, and
-/// `ogkm-610: .../msgq.h:30-39` = `ogkm-580: .../inc/msgq/msgq.h:30-39` — both headers are
-/// byte-identical at the two tags, same lines, only the path moved). They live in a value
-/// the ABI layer supplies so that this crate carries none of them.
+/// 見出しの形、版の印、`MSGQ_MSG_SIZE_MIN`、位置の置き場所は、測った表から来る [`MsgqWire`] が持つ
+/// （`kf_abi::versions::DriverAbiTable::msgq_wire`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MsgqAbi {
-    /// The `MSGQ_VERSION` this driver publishes and requires.
-    pub version: u32,
-    /// `MSGQ_MSG_SIZE_MIN` — the floor on element size.
-    pub msg_size_min: u32,
-    /// The `MSGQ_FLAGS_SWAP_RX` bit.
-    pub swap_rx_flag: u32,
+    /// 見出しの形と `msgq` の定数。
+    pub wire: MsgqWire,
     /// The stride the shared region's self-describing page table is written in — one
     /// `RmPhysAddr` per `RM_PAGE_SIZE` page (`ogkm-610: message_queue_cpu.c:295-316`,
-    /// `ogkm-580: :273-294` — the same `memdescGetPhysAddrs` call with the same
-    /// `RM_PAGE_SIZE` stride at both tags).
+    /// `ogkm-580: :273-294`, `ogkm-615.78.08: :287-312`).
     ///
     /// ★ **This is `RM_PAGE_SIZE`, a driver constant, and emphatically not the host CPU
     /// page size** (`src/nvidia/inc/kernel/gpu/mem_mgr/rm_page_size.h:38`:
-    /// `#define RM_PAGE_SIZE 4096` — same path, same line, same text at `ogkm-580` and
-    /// `ogkm-610`). On an arm64 host with 64 KiB pages the guest's table is still written
-    /// in 4 KiB strides, so a port that reached for the host's page size here would be
-    /// wrong on exactly the platform the portability gate exists for. It
-    /// arrives as an ABI value for the same reason every other number here does.
+    /// `#define RM_PAGE_SIZE 4096` — same path, same line, same text at `ogkm-580`,
+    /// `ogkm-610` and `ogkm-615.78.08`). On an arm64 host with 64 KiB pages the guest's table
+    /// is still written in 4 KiB strides.
     pub region_page_size: u32,
+}
+
+impl MsgqAbi {
+    /// 位置の数え方。
+    #[must_use]
+    pub fn counting(&self) -> RingCounting {
+        match self.wire.pointers {
+            MsgqPointerWire::InBackingStore { .. } => RingCounting::Modular,
+            MsgqPointerWire::Registers => RingCounting::Monotonic,
+        }
+    }
+}
+
+/// 列の位置の数え方。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RingCounting {
+    /// ≤ 610：位置は `msgCount` で割った余りで、満杯と空を分けるために一つ空けておく
+    /// （`ogkm-610: msgq.c:490-496, 660-666`）。
+    Modular,
+    /// 615 から：位置は増え続ける数で、区画は `位置 % msgCount`。差が `msgCount` なら満杯
+    /// （`ogkm-615.78.08: src/nvidia/inc/libraries/msgq/msgq_priv.h:55-63`、
+    /// `src/nvidia/src/libraries/msgq/msgq.c:283-321, 398-428`）。
+    Monotonic,
+}
+
+impl RingCounting {
+    /// 受け手が読める数。
+    ///
+    /// # Errors
+    ///
+    /// [`GspFault::PeerWritePtrOutOfRange`]。
+    pub fn available(
+        self,
+        write_ptr: u32,
+        read_ptr: u32,
+        count: MsgCount,
+    ) -> Result<u32, GspFault> {
+        match self {
+            RingCounting::Modular => available_elements(write_ptr, read_ptr, count),
+            RingCounting::Monotonic => {
+                let d = write_ptr.wrapping_sub(read_ptr);
+                if d > count.get() {
+                    return Err(GspFault::PeerWritePtrOutOfRange {
+                        value: write_ptr,
+                        count: count.get(),
+                    });
+                }
+                Ok(d)
+            }
+        }
+    }
+
+    /// 送り手が書ける数。
+    ///
+    /// # Errors
+    ///
+    /// [`GspFault::PeerReadPtrOutOfRange`]。
+    pub fn free(self, read_ptr: u32, write_ptr: u32, count: MsgCount) -> Result<u32, GspFault> {
+        match self {
+            RingCounting::Modular => free_elements(read_ptr, write_ptr, count),
+            RingCounting::Monotonic => {
+                let d = write_ptr.wrapping_sub(read_ptr);
+                if d > count.get() {
+                    return Err(GspFault::PeerReadPtrOutOfRange {
+                        value: read_ptr,
+                        count: count.get(),
+                    });
+                }
+                Ok(count.get() - d)
+            }
+        }
+    }
+
+    /// 位置 `p` を `n` 進める。
+    #[must_use]
+    pub fn advance(self, p: u32, n: u32, count: MsgCount) -> u32 {
+        match self {
+            RingCounting::Modular => {
+                let sum = (u64::from(p) + u64::from(n)) % u64::from(count.get());
+                u32::try_from(sum).unwrap_or(0)
+            }
+            RingCounting::Monotonic => p.wrapping_add(n),
+        }
+    }
+
+    /// 結んだばかりの送り手の空きの数。`msgqTxCreate` が `txFree` に入れる値
+    /// （`ogkm-610: msgq.c:258-261` は `msgCount - 1`、`ogkm-615.78.08: msgq.c:148-149` は `msgCount`）。
+    #[must_use]
+    pub fn fresh_free(self, count: MsgCount) -> u32 {
+        match self {
+            RingCounting::Modular => count.get() - 1,
+            RingCounting::Monotonic => count.get(),
+        }
+    }
 }
 
 /// A ring's element count — **never zero, by type**.
@@ -125,11 +202,13 @@ impl Slot {
 
 /// The `msgqTxHeader` a queue's producer publishes, decoded.
 ///
-/// Not a `#[repr(C)]` mirror — decoding is `from_le_bytes` over a byte slice, per the
-/// same discipline `kayfabe-abi` states for its own generated layouts.
+/// Not a `#[repr(C)]` mirror — decoding reads each field at the offset and width the
+/// measured layout gives ([`MsgqWire`]). 615 からの版 2.0 の見出しには `writePtr`・`flags`・
+/// `rxHdrOff` が無く、その三つは 0 として持つ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TxHeader {
-    /// `version` — must equal [`MsgqAbi::version`] or the peer refuses with `-9`.
+    /// `version`（2.0 からは `versionMajor`）— must equal the wire's version or the peer
+    /// refuses with `-9`.
     pub version: u32,
     /// `size` — the whole backing store, in bytes.
     pub size: u32,
@@ -137,89 +216,99 @@ pub struct TxHeader {
     pub msg_size: u32,
     /// `msgCount` — elements in the ring.
     pub msg_count: u32,
-    /// `writePtr` — the producer's position, modulo `msgCount`.
+    /// `writePtr` — the producer's position, modulo `msgCount`（版 2.0 では無い）。
     pub write_ptr: u32,
-    /// `flags` — carries `MSGQ_FLAGS_SWAP_RX`.
+    /// `flags` — carries `MSGQ_FLAGS_SWAP_RX`（版 2.0 では無い）。
     pub flags: u32,
-    /// `rxHdrOff` — where the *consumer's* 4-byte header sits in this backing store.
+    /// `rxHdrOff` — where the *consumer's* header sits in this backing store（版 2.0 では無い）。
     pub rx_hdr_off: u32,
     /// `entryOff` — where the elements start in this backing store.
     pub entry_off: u32,
 }
 
-impl TxHeader {
-    /// Field count. The header is exactly this many little-endian `u32`s.
-    pub const WORDS: usize = 8;
-    /// `sizeof(msgqTxHeader)` — a consequence of [`TxHeader::WORDS`].
-    pub const BYTES: usize = TxHeader::WORDS * 4;
-    /// Byte offset of `writePtr`, the one field a producer rewrites in place.
-    pub const WRITE_PTR_OFFSET: u64 = 16;
+fn get(bytes: &[u8], off: usize, width: usize) -> u32 {
+    let mut b = [0u8; 4];
+    b[..width].copy_from_slice(&bytes[off..off + width]);
+    u32::from_le_bytes(b)
+}
 
+fn set(out: &mut [u8], off: usize, width: usize, v: u32) {
+    out[off..off + width].copy_from_slice(&v.to_le_bytes()[..width]);
+}
+
+impl TxHeader {
     /// Decode a header from the guest's backing store.
     ///
     /// # Errors
     ///
-    /// [`GspFault::Truncated`] if fewer than [`TxHeader::BYTES`] bytes are supplied.
-    pub fn decode(bytes: &[u8]) -> Result<TxHeader, GspFault> {
-        if bytes.len() < TxHeader::BYTES {
+    /// [`GspFault::Truncated`] if fewer than `wire.header_bytes` bytes are supplied.
+    pub fn decode(wire: &MsgqWire, bytes: &[u8]) -> Result<TxHeader, GspFault> {
+        if bytes.len() < wire.header_bytes {
             return Err(GspFault::Truncated {
-                need: TxHeader::BYTES,
+                need: wire.header_bytes,
                 have: bytes.len(),
             });
         }
-        let w = |i: usize| -> u32 {
-            let mut b = [0u8; 4];
-            b.copy_from_slice(&bytes[i * 4..i * 4 + 4]);
-            u32::from_le_bytes(b)
+        let (write_ptr, flags, rx_hdr_off) = match wire.pointers {
+            MsgqPointerWire::InBackingStore {
+                write_ptr_off,
+                flags_off,
+                rx_hdr_off_off,
+                ..
+            } => (
+                get(bytes, write_ptr_off, 4),
+                get(bytes, flags_off, 4),
+                get(bytes, rx_hdr_off_off, 4),
+            ),
+            MsgqPointerWire::Registers => (0, 0, 0),
         };
         Ok(TxHeader {
-            version: w(0),
-            size: w(1),
-            msg_size: w(2),
-            msg_count: w(3),
-            write_ptr: w(4),
-            flags: w(5),
-            rx_hdr_off: w(6),
-            entry_off: w(7),
+            version: get(bytes, wire.version.off, wire.version.bytes),
+            size: get(bytes, wire.size_off, 4),
+            msg_size: get(bytes, wire.msg_size_off, 4),
+            msg_count: get(bytes, wire.msg_count_off, 4),
+            write_ptr,
+            flags,
+            rx_hdr_off,
+            entry_off: get(bytes, wire.entry_off_off, 4),
         })
     }
 
-    /// Encode a header for publication.
+    /// Encode a header for publication. 書かない欄（版 2.0 の `versionMinor` と `reserved`）は 0。
     #[must_use]
-    pub fn encode(&self) -> [u8; TxHeader::BYTES] {
-        let mut out = [0u8; TxHeader::BYTES];
-        for (i, v) in [
-            self.version,
-            self.size,
-            self.msg_size,
-            self.msg_count,
-            self.write_ptr,
-            self.flags,
-            self.rx_hdr_off,
-            self.entry_off,
-        ]
-        .into_iter()
-        .enumerate()
+    pub fn encode(&self, wire: &MsgqWire) -> Vec<u8> {
+        let mut out = vec![0u8; wire.header_bytes];
+        set(&mut out, wire.version.off, wire.version.bytes, self.version);
+        set(&mut out, wire.size_off, 4, self.size);
+        set(&mut out, wire.msg_size_off, 4, self.msg_size);
+        set(&mut out, wire.msg_count_off, 4, self.msg_count);
+        set(&mut out, wire.entry_off_off, 4, self.entry_off);
+        if let MsgqPointerWire::InBackingStore {
+            write_ptr_off,
+            flags_off,
+            rx_hdr_off_off,
+            ..
+        } = wire.pointers
         {
-            out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            set(&mut out, write_ptr_off, 4, self.write_ptr);
+            set(&mut out, flags_off, 4, self.flags);
+            set(&mut out, rx_hdr_off_off, 4, self.rx_hdr_off);
         }
         out
     }
 }
 
-/// `sizeof(msgqRxHeader)` — one `u32`, `readPtr` (`ogkm-610: msgq_priv.h:61-65`,
-/// `ogkm-580: :61-65` — the header is byte-identical at both tags).
-pub const RX_HEADER_BYTES: u32 = 4;
-
 /// Run the guest's own `msgqRxLink` acceptance predicate against a header we are about
 /// to publish.
 ///
 /// Reproduced check-for-check from `ogkm-610: msgq.c:329-405` (`ogkm-580: :330-406`), in
-/// the guest's order, with the guest's return codes. The nine checks and their codes are
-/// identical at both tags. Two of the nine checks are *guest-local state* and cannot be
-/// evaluated from here — `-1` (the handle is already linked) and `-5` (a null backing
-/// store) — so they are absent from this function and present in [`RxLinkCode`] only as
-/// vocabulary.
+/// the guest's order, with the guest's return codes. Two of the checks are *guest-local state*
+/// and cannot be evaluated from here — `-1` (the handle is already linked) and `-5` (a null
+/// backing store) — so they are absent from this function and present in [`RxLinkCode`] only
+/// as vocabulary.
+///
+/// 版 2.0 の `-10` は `msgCount` の一致だけを見る（`ogkm-615.78.08: msgq.c:250-260`）。
+/// `rxHdrOff` の項は位置が見出しにある版だけのもの。
 ///
 /// `peer_tx_rx_hdr_off` is the **command** queue's `rxHdrOff`, not ours: check `-10`'s
 /// middle term reads `pQueue->tx.rxHdrOff`, the local TX side's value, while every other
@@ -237,7 +326,8 @@ pub fn rx_link_check(
     msg_size: u32,
     abi: &MsgqAbi,
 ) -> Result<(), RxLinkCode> {
-    if msg_size < abi.msg_size_min {
+    let wire = &abi.wire;
+    if msg_size < wire.msg_size_min {
         return Err(RxLinkCode::MsgSizeBelowMin); // -2
     }
     if msg_size > size {
@@ -252,17 +342,24 @@ pub fn rx_link_check(
     if published.msg_size != msg_size {
         return Err(RxLinkCode::MsgSizeMismatch); // -8
     }
-    if published.version != abi.version {
+    if published.version != wire.version.value {
         return Err(RxLinkCode::VersionMismatch); // -9
     }
     let derived_count = size
         .saturating_sub(published.entry_off)
         .checked_div(msg_size)
         .unwrap_or(0);
-    if published.rx_hdr_off < u32::try_from(TxHeader::BYTES).unwrap_or(u32::MAX)
-        || published.entry_off < peer_tx_rx_hdr_off.saturating_add(RX_HEADER_BYTES)
-        || published.msg_count != derived_count
-    {
+    let pointer_terms_ok = match wire.pointers {
+        MsgqPointerWire::InBackingStore {
+            rx_header_bytes, ..
+        } => {
+            let rx = u32::try_from(rx_header_bytes).unwrap_or(u32::MAX);
+            published.rx_hdr_off >= u32::try_from(wire.header_bytes).unwrap_or(u32::MAX)
+                && published.entry_off >= peer_tx_rx_hdr_off.saturating_add(rx)
+        }
+        MsgqPointerWire::Registers => true,
+    };
+    if !pointer_terms_ok || published.msg_count != derived_count {
         return Err(RxLinkCode::DerivedFieldsMismatch); // -10
     }
     Ok(())
@@ -358,7 +455,8 @@ pub fn available_elements(write_ptr: u32, read_ptr: u32, count: MsgCount) -> Res
 /// mark-consumed leaves `rxSeqNum` where it was. Either way it is never reset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TxCursor {
-    /// Ring position, always `< msgCount`.
+    /// Ring position：位置が見出しにある版では `< msgCount`、版 2.0 では増え続ける数
+    /// （[`RingCounting`]）。
     pub write_ptr: u32,
     /// ★ The producer's **cached** free-element count, exactly as `msgq` keeps it.
     ///
@@ -380,12 +478,12 @@ pub struct TxCursor {
 }
 
 impl TxCursor {
-    /// A cursor for a freshly bound ring: position 0, `msgCount - 1` free.
+    /// A cursor for a freshly bound ring: position 0, [`RingCounting::fresh_free`] free.
     #[must_use]
-    pub fn fresh(count: MsgCount) -> TxCursor {
+    pub fn fresh(count: MsgCount, counting: RingCounting) -> TxCursor {
         TxCursor {
             write_ptr: 0,
-            free_cache: count.get() - 1,
+            free_cache: counting.fresh_free(count),
         }
     }
 }
@@ -394,7 +492,7 @@ impl TxCursor {
 /// same reason [`TxCursor`] is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RxCursor {
-    /// Ring position, always `< msgCount`.
+    /// Ring position（[`TxCursor::write_ptr`] と同じ数え方）。
     pub read_ptr: u32,
 }
 
@@ -410,6 +508,7 @@ pub struct MsgqGeometry {
     stat_off: u64,
     header: TxHeader,
     msg_count: MsgCount,
+    wire: MsgqWire,
 }
 
 impl MsgqGeometry {
@@ -417,11 +516,12 @@ impl MsgqGeometry {
     ///
     /// `cmd_off`/`stat_off` are the guest's `cmdQueueOffset`/`statQueueOffset` — **byte
     /// offsets into the region**, not addresses (`ogkm-610: kernel_gsp.c:5484-5485`,
-    /// `ogkm-580: :4488-4489`; the previous citation of `:5483-5484` was off by one, it
-    /// named `pageTableEntryCount` and `cmdQueueOffset`). Both tags assign the same two
-    /// values from the same two sources; 610 then assigns five further geometry fields
-    /// (`:5486-5490`) that `MESSAGE_QUEUE_INIT_ARGUMENTS` does not have at 580, which is
-    /// why nothing in this function reads geometry out of the init args.
+    /// `ogkm-580: :4488-4489`, `ogkm-615.78.08: :6151-6152`).
+    ///
+    /// ⚠ 状態の列の大きさは、命令の列の見出しと同じと見なす：公開する見出しは CPU-RM の命令の列の
+    /// 見出しの写しだから。615 では状態の列の大きさを registry で変えられる
+    /// （`ogkm-615.78.08: message_queue_cpu.c:97-104`）が、初期化の引数はその大きさを渡さないので、
+    /// 変えた構成はここで扱わない。
     ///
     /// # Errors
     ///
@@ -435,18 +535,20 @@ impl MsgqGeometry {
         stat_off: u64,
         abi: &MsgqAbi,
     ) -> Result<MsgqGeometry, GspFault> {
-        let mut buf = [0u8; TxHeader::BYTES];
+        let wire = abi.wire;
+        let mut buf = vec![0u8; wire.header_bytes];
         region.read(ram, cmd_off, &mut buf)?;
-        let header = TxHeader::decode(&buf)?;
+        let header = TxHeader::decode(&wire, &buf)?;
 
         // ★ Item 11 of the invariant list. `rxSwapped` is the AND of BOTH sides' flags
         // (`ogkm-610: msgq.c:411-412`, `ogkm-580: :412-413`); the guest always sets it in
         // its `msgqTxCreate` call (`ogkm-610: message_queue_cpu.c:174-180`,
-        // `ogkm-580: :155-161`) and nouveau hardcodes it
-        // (`nv: r535/gsp.c:1171`). Without it the read-pointer polarity flips and both
-        // sides deadlock **silently, with no error** — so this refusal converts the one
-        // failure mode that produces no diagnostic into a named one.
-        if header.flags & abi.swap_rx_flag == 0 {
+        // `ogkm-580: :155-161`) and nouveau hardcodes it (`nv: r535/gsp.c:1171`). Without it
+        // the read-pointer polarity flips and both sides deadlock **silently, with no
+        // error**. 版 2.0 には `flags` も入れ替えも無い。
+        if let MsgqPointerWire::InBackingStore { swap_rx_flag, .. } = wire.pointers
+            && header.flags & swap_rx_flag == 0
+        {
             return Err(GspFault::SwapRxNotAgreed {
                 flags: header.flags,
             });
@@ -477,6 +579,7 @@ impl MsgqGeometry {
             stat_off,
             header: published,
             msg_count,
+            wire,
         };
         // Both queues must fit inside the region the guest described, or an element
         // access would resolve outside it. Checked once, here, so no later access can be
@@ -493,21 +596,30 @@ impl MsgqGeometry {
         self.header
     }
 
+    /// [`Self::published_header`] as the bytes written at the status queue's start.
+    #[must_use]
+    pub fn published_header_bytes(&self) -> Vec<u8> {
+        self.header.encode(&self.wire)
+    }
+
     /// The ring's element count.
     #[must_use]
     pub fn msg_count(&self) -> MsgCount {
         self.msg_count
     }
 
+    /// 位置の数え方。
+    #[must_use]
+    pub fn counting(&self) -> RingCounting {
+        match self.wire.pointers {
+            MsgqPointerWire::InBackingStore { .. } => RingCounting::Modular,
+            MsgqPointerWire::Registers => RingCounting::Monotonic,
+        }
+    }
+
     /// One element's size in bytes — the stride the ring was created with, which is also
-    /// the driver's element-size floor. **★ SEAM in how that floor is spelled, not in its
-    /// value.** At 610 it is a *runtime* field, `pRmQueueInfo->queueElementSizeMin =
-    /// RM_PAGE_SIZE` (`ogkm-610: message_queue_cpu.c:88`), passed to `msgqTxCreate` at
-    /// `:177`. At 580 no such field exists anywhere in the tree; it is the compile-time
-    /// `#define GSP_MSG_QUEUE_ELEMENT_SIZE_MIN RM_PAGE_SIZE`
-    /// (`ogkm-580: src/nvidia/inc/kernel/gpu/gsp/message_queue_priv.h:91`), passed to
-    /// `msgqTxCreate` at `ogkm-580: message_queue_cpu.c:158`. Both resolve to 4096, and
-    /// this accessor reads neither: it returns the `msgSize` the guest published.
+    /// the driver's element-size floor (`RM_PAGE_SIZE` at 580, 610 and 615). This accessor
+    /// reads no constant: it returns the `msgSize` the guest published.
     #[must_use]
     pub fn element_size(&self) -> u32 {
         self.header.msg_size
@@ -519,16 +631,27 @@ impl MsgqGeometry {
         &self.region
     }
 
-    /// Offset of the guest's command-queue `writePtr`.
-    #[must_use]
-    pub fn cmd_write_ptr_off(&self) -> u64 {
-        self.cmd_off + TxHeader::WRITE_PTR_OFFSET
+    fn in_store(&self) -> Option<(usize, usize)> {
+        match self.wire.pointers {
+            MsgqPointerWire::InBackingStore {
+                write_ptr_off,
+                read_ptr_off,
+                ..
+            } => Some((write_ptr_off, read_ptr_off)),
+            MsgqPointerWire::Registers => None,
+        }
     }
 
-    /// Offset of our status-queue `writePtr`.
+    /// Offset of the guest's command-queue `writePtr`（位置が register にある版では `None`）。
     #[must_use]
-    pub fn stat_write_ptr_off(&self) -> u64 {
-        self.stat_off + TxHeader::WRITE_PTR_OFFSET
+    pub fn cmd_write_ptr_off(&self) -> Option<u64> {
+        self.in_store().map(|(w, _)| self.cmd_off + w as u64)
+    }
+
+    /// Offset of our status-queue `writePtr`（同じく）。
+    #[must_use]
+    pub fn stat_write_ptr_off(&self) -> Option<u64> {
+        self.in_store().map(|(w, _)| self.stat_off + w as u64)
     }
 
     /// Where the guest publishes **its** consumption of the status queue.
@@ -537,8 +660,9 @@ impl MsgqGeometry {
     /// backing store's rx header (`ogkm-610: msgq.c:416-419`, `ogkm-580: :417-420`), and
     /// the guest's own store is the command queue.
     #[must_use]
-    pub fn peer_stat_read_ptr_off(&self) -> u64 {
-        self.cmd_off + u64::from(self.header.rx_hdr_off)
+    pub fn peer_stat_read_ptr_off(&self) -> Option<u64> {
+        self.in_store()
+            .map(|(_, r)| self.cmd_off + u64::from(self.header.rx_hdr_off) + r as u64)
     }
 
     /// Where **we** publish our consumption of the command queue: the status queue's rx
@@ -548,8 +672,9 @@ impl MsgqGeometry {
     /// left the guest seeing zero free space and reporting *"buffer is full"* once ~63
     /// command elements had accumulated (`C: src/qemu/nvkvm_gpu_emul.c:3352-3358`).
     #[must_use]
-    pub fn cmd_read_ptr_ack_off(&self) -> u64 {
-        self.stat_off + u64::from(self.header.rx_hdr_off)
+    pub fn cmd_read_ptr_ack_off(&self) -> Option<u64> {
+        self.in_store()
+            .map(|(_, r)| self.stat_off + u64::from(self.header.rx_hdr_off) + r as u64)
     }
 
     /// Offset of command-queue element `slot`.
@@ -571,6 +696,7 @@ impl MsgqGeometry {
 
 kf_util::assert_send_sync!(
     MsgqAbi,
+    RingCounting,
     MsgCount,
     Slot,
     TxHeader,

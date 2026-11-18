@@ -98,6 +98,61 @@ pub fn log_nocat(driver: &kf_abi::versions::DriverAbiTable, payload: &[u8], sequ
     );
 }
 
+/// 615 からの GMCAPI `GSP_INIT` が渡す system info（NVKV の列、`NVGMC_SI_*`）を、その版の
+/// `GspSystemInfo` の形の像にする。fn 72 の本体を読む側（`consoleMemSize`、`sysTimerOffsetNs`、
+/// `bGspNocatEnabled`）が、同じ形のまま読める。
+///
+/// 置くのは読む側のいる三つの欄だけで、残りは 0。鍵と値の形はゲストの組み立てのとおり：
+/// `CONSOLE_MEM_SIZE` と `SYS_TIMER_OFFSET_NS` は `SEQ64`、`PLATFORM_FLAGS` は `SEQ64` の一つで
+/// `GSP_NOCAT_ENABLED` は bit 5（`ogkm-615.78.08: src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c:5061,
+/// 5138, 5155-5198`、鍵は `src/nvidia/interface/gmcapi/gmcapi_system_info.h`）。
+///
+/// # Errors
+///
+/// 列が NVKV として読めないか、その版の `GspSystemInfo` が測った表に無いとき。理由を文で返す。
+pub fn image_from_gmcapi(
+    driver: &kf_abi::versions::DriverAbiTable,
+    data: &[u8],
+) -> Result<Vec<u8>, String> {
+    use kf_abi::gmcapi::si;
+    use kf_abi::nvkv::{NvkvValue, decode, words_of};
+    let version = driver.driver_version();
+    let layout = kf_abi::matrix::Resolved::of(&kf_abi::generated::matrix::GSPSYSTEMINFO, version)
+        .map_err(|e| format!("GspSystemInfo の形が {version} に無い：{e}"))?;
+    let entries = decode(&words_of(data)).map_err(|e| e.to_string())?;
+    let value = |key: u16| {
+        entries
+            .iter()
+            .find_map(|e| match (e.idx, e.key == key, &e.value) {
+                (0, true, NvkvValue::U64(v)) => Some(*v),
+                (0, true, NvkvValue::U32(v)) => Some(u64::from(*v)),
+                _ => None,
+            })
+    };
+    let mut image = vec![0u8; layout.size()];
+    let mut put = |path: &str, v: u64| {
+        if let Some(r) = layout.maybe(path).and_then(|f| f.range())
+            && let Some(dst) = image.get_mut(r)
+        {
+            let n = dst.len().min(8);
+            dst[..n].copy_from_slice(&v.to_le_bytes()[..n]);
+        }
+    };
+    if let Some(v) = value(si::CONSOLE_MEM_SIZE) {
+        put("consoleMemSize", v);
+    }
+    if let Some(v) = value(si::SYS_TIMER_OFFSET_NS) {
+        put("sysTimerOffsetNs", v);
+    }
+    if let Some(v) = value(si::PLATFORM_FLAGS) {
+        put(
+            "bGspNocatEnabled",
+            (v >> si::PLATFORM_FLAGS_GSP_NOCAT_ENABLED_BIT) & 1,
+        );
+    }
+    Ok(image)
+}
+
 /// One stashed fn 72.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StashedSystemInfo {

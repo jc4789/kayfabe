@@ -54,67 +54,28 @@
 //! on a belief.
 
 use crate::element::{
-    ElementLayout, IncomingRpc, MsgLen, OutgoingRpc, decode_message, encode_message, max_elements,
-    peek_elem_count, peek_len, peek_seq_num,
+    ElementLayout, Frame, IncomingGmcapi, IncomingRpc, MsgLen, OutgoingRpc, decode_frame,
+    encode_gmcapi, encode_message, max_elements, peek_elem_count, peek_len, peek_seq_num,
+    seen_mark,
 };
 use crate::fault::GspFault;
 use crate::ram::{GuestRam, RegionMap};
-use crate::ring::{MsgqAbi, MsgqGeometry, RxCursor, TxCursor, available_elements, free_elements};
-use crate::rpc::{Disposition, RpcAbi, RpcCommand, RpcFunction};
+use crate::ring::{MsgqAbi, MsgqGeometry, RingCounting, RxCursor, TxCursor};
+use crate::rpc::{Disposition, FunctionCodes, RpcAbi, RpcCommand, RpcFunction};
 use kf_abi::NV_ERR_NOT_SUPPORTED;
-use kf_abi::versions::DriverAbiTable;
+use kf_abi::gmcapi::GmcapiHeader;
+use kf_abi::versions::{
+    DriverAbiTable, GspBootWire, GspInitArgsWire, MESSAGE_QUEUE_INIT_FLAG_ENCRYPTION,
+};
 use kf_abi::view::RpcEnvelope;
 use kf_arch::{
     AfterSuspend, Arch, ArchBootState, BootContext, BootPhase, BootStep, GspObservation, RegWrite,
 };
 
-/// Where the fields of `MESSAGE_QUEUE_INIT_ARGUMENTS` are, for one driver version.
-///
-/// ★ The struct has **three** shapes across the four available trees, and the C parses
-/// one of them: r535 has 6 fields including a lockless queue pair
-/// (`nv: r535/nvrm/gsp.h:578-585`); r570 has the first 4 only
-/// (`nv: r570/nvrm/gsp.h:497-502`) and **the bench's 580 is that same 4-field shape
-/// verbatim** (`ogkm-580: src/nvidia/inc/kernel/gpu/gsp/gsp_init_args.h:29-34`); 610 has
-/// those 4 plus five *geometry* fields (`ogkm-610: :32-42`). The C reads 32 bytes as
-/// the first four (`C: src/qemu/nvkvm_gpu_emul.c:3411-3425`) — right for r570, 580 and
-/// 610, right by luck for r535, and right about the padding (`NvLength` is `size_t`, so
-/// there are 4 pad bytes after the `u32` at +8) only because it hard-codes it.
-///
-/// ⚠ The divergence does not stop at this struct: `MESSAGE_QUEUE_INIT_ARGUMENTS` is the
-/// **first** member of `GSP_ARGUMENTS_CACHED` and grows 40 bytes at 610, so *every*
-/// subsequent offset differs, and 610 additionally appends `rmStateMonitorBufferArgs` and
-/// `bindataArgs` (`ogkm-580: gsp_init_args.h:45-64` vs `ogkm-610: :53-83`). Nothing here
-/// reads them today; the first person who needs one must not transcribe a 610 offset.
-///
-/// `element_hdr_size_off` is the **capability** the plan asks for, not an assumption: on
-/// 610 the guest hands us `queueElementHdrSize` itself — declared in its init args
-/// (`ogkm-610: gsp_init_args.h:37`) and computed with the CC tag already folded in
-/// (`ogkm-610: message_queue_cpu.c:82-86`) — so on that version even the element header
-/// size is derived rather than keyed on a version.
-///
-/// ★ **SEAM: at 580 there is no such field on either side, so this is `None` there.** The
-/// header size is the compile-time `NV_OFFSETOF(GSP_MSG_QUEUE_ELEMENT, rpc)` = 48, and the
-/// CC `authTagBuffer`/`aadBuffer` sit *inside* that header rather than being appended to
-/// it, so there is nothing to fold in (`ogkm-580: message_queue_priv.h:43-51, 93`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct InitArgsLayout {
-    /// Offset of `sharedMemPhysAddr` (`u64`).
-    pub shared_mem_pa_off: usize,
-    /// Offset of `pageTableEntryCount` (`u32`).
-    pub pte_count_off: usize,
-    /// Offset of `cmdQueueOffset` (`u64`) — a **byte offset into the region**.
-    pub cmd_queue_off_off: usize,
-    /// Offset of `statQueueOffset` (`u64`) — likewise.
-    pub stat_queue_off_off: usize,
-    /// Bytes that must be readable for the fields above.
-    pub min_size: usize,
-    /// Offset of `queueElementHdrSize` (`u64`), on versions that declare it.
-    pub element_hdr_size_off: Option<usize>,
-}
-
 /// Everything Axis A supplies to the faked GSP.
 ///
 /// One value, so a second driver version is a second value and never a second code path.
+/// 組むのは [`GspAbi::assemble`] だけで、版の違いは全部、測った表（[`DriverAbiTable`]）から来る。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GspAbi {
     /// The `msgq` library constants.
@@ -123,19 +84,57 @@ pub struct GspAbi {
     pub element: ElementLayout,
     /// The RPC envelope + function ids.
     pub rpc: RpcAbi,
-    /// `queueElementSizeMax`. A **runtime field** at 610, set to `RM_PAGE_SIZE * 16`
+    /// `queueElementSizeMax`. A **runtime field** at 610 and 615, set to `RM_PAGE_SIZE * 16`
     /// (`ogkm-610: message_queue_cpu.c:88-89`) and additionally declared by the guest in
-    /// its init args on that version. At 580 it is a **compile-time constant**,
+    /// its init args on those versions. At 580 it is a **compile-time constant**,
     /// `GSP_MSG_QUEUE_ELEMENT_SIZE_MIN * 16` (`ogkm-580: message_queue_priv.h:91-92`),
     /// declared nowhere on the wire. Both evaluate to 65 536; only the provenance differs,
     /// which is why this is a field here and not a constant.
     pub element_size_max: u32,
-    /// Where the init-args fields are.
-    pub init_args: InitArgsLayout,
+    /// `MESSAGE_QUEUE_INIT_ARGUMENTS` の欄の位置と幅（RMARGS の頭から）。
+    pub init_args: GspInitArgsWire,
     /// The wire-layout table for the detected driver version. Keyed on the **full**
     /// `major.minor.patch`, with `NoTableForVersion` below the floor — never a
     /// nearest-neighbour fallback (`rs: crates/kayfabe-abi/src/versions.rs`).
     pub driver: DriverAbiTable,
+}
+
+/// `RM_PAGE_SIZE`：共有の記憶の頁表の間隔。ホストの頁の大きさではない
+/// （`src/nvidia/inc/kernel/gpu/mem_mgr/rm_page_size.h:38`、`ogkm-580`・`ogkm-610`・`ogkm-615.78.08`
+/// で同じ行）。
+const RM_PAGE_SIZE: u32 = 4096;
+/// RPC の封筒の `header_version`（`ogkm-615.78.08: src/nvidia/inc/kernel/vgpu/rpc_headers.h:56-59`、
+/// 580 と 610 でも同じ値）。
+const RPC_HEADER_VERSION: u32 = 0x0300_0000;
+
+impl GspAbi {
+    /// 一つの版の表と RPC の番号から組む。
+    ///
+    /// # Errors
+    ///
+    /// 表の要素の形が要素として成り立たないとき（[`ElementLayout::from_wire`]）。
+    pub fn assemble(table: &DriverAbiTable, codes: FunctionCodes) -> Result<GspAbi, GspFault> {
+        Ok(GspAbi {
+            msgq: MsgqAbi {
+                wire: table.msgq_wire(),
+                region_page_size: RM_PAGE_SIZE,
+            },
+            element: ElementLayout::from_wire(table.gsp_element_wire())?,
+            rpc: RpcAbi {
+                header_version: RPC_HEADER_VERSION,
+                codes,
+            },
+            element_size_max: table.gsp_element_size_max(),
+            init_args: table.gsp_init_args_wire(),
+            driver: *table,
+        })
+    }
+
+    /// 起動の返事の形：`GSP_INIT_DONE` の事象か、GMCAPI の `GSP_INIT` の返事か。
+    #[must_use]
+    pub fn boot_wire(&self) -> GspBootWire {
+        self.driver.gsp_boot_wire()
+    }
 }
 
 // ★ [`BootPhase`] moved to `kf_arch::gsp` at task #121 and is re-exported below.
@@ -298,6 +297,39 @@ pub struct ServiceReport {
     /// decoding a body, and this stage does not decode bodies (see `crate::rpc`'s module
     /// docs); the crate that owns the control vocabulary attaches that.
     pub unserviced: Vec<Unserviced>,
+    /// GMCAPI の命令のうち、装置の殻が知るべきもの（615 から）。
+    pub gmcapi: Vec<GmcapiEvent>,
+}
+
+impl ServiceReport {
+    /// 後の報告 `r` を、この報告の後ろへつなぐ。
+    pub fn merge(&mut self, mut r: ServiceReport) {
+        self.transitions.append(&mut r.transitions);
+        self.commands.append(&mut r.commands);
+        self.unserviced.append(&mut r.unserviced);
+        self.gmcapi.append(&mut r.gmcapi);
+        self.raise_status_irq |= r.raise_status_irq;
+    }
+}
+
+/// 装置の殻に伝える GMCAPI の命令（615 から）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GmcapiEvent {
+    /// `GSP_INIT`：ゲストが system info を渡し、static info の返事を受け取った。fn 72 と fn 65 を
+    /// 合わせた役目で、この命令から一つのドライバーの生が始まる
+    /// （`ogkm-615.78.08: src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c:5313-5361`）。
+    GspInit {
+        /// 返事の `status`。
+        status: u32,
+    },
+    /// `GSP_SUSPEND`：fn 47 の代わり。返事は無い
+    /// （`ogkm-615.78.08: src/nvidia/interface/gmcapi/gmcapi_gsp.h:49-57`）。
+    GspSuspend {
+        /// `GMCAPI_GSP_SUSPEND_FLAGS_PM_TRANSITION`。
+        pm: bool,
+        /// `GMCAPI_GSP_SUSPEND_FLAGS_GC6_ENTERING`。
+        gc6: bool,
+    },
 }
 
 /// ★★★★★ §16.76 — what one call to [`GspFsm::deliver_events`] did.
@@ -630,6 +662,24 @@ pub trait CommandPolicy: Send {
     fn defers(&mut self, _cmd: &RpcCommand) -> Option<Deferred> {
         None
     }
+
+    /// GMCAPI の命令（615 から）に答える。`None` なら FSM が `NV_ERR_NOT_SUPPORTED` で断る。
+    ///
+    /// 答えるのは返事を待つ命令だけ（今は `GSP_INIT`）。`GSP_SUSPEND` のような送りっぱなしの命令は
+    /// FSM が扱い、ここへは来ない。
+    fn respond_gmcapi(&mut self, _cmd: &IncomingGmcapi) -> Option<GmcapiReply> {
+        None
+    }
+}
+
+/// GMCAPI の命令への返事：`status` と `data`（`gmcapiDispatch` は返事の見出しの `status` と `size`
+/// を読む、`ogkm-615.78.08: src/nvidia/src/kernel/gmcapi/gmcapi_impl.c:43-156`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GmcapiReply {
+    /// `NV_STATUS`。
+    pub status: u32,
+    /// 返事の `data`。
+    pub data: Vec<u8>,
 }
 
 /// ★★★ **A link that SEES every command and cannot answer one** — the seam for a fact the
@@ -860,6 +910,10 @@ impl CommandPolicy for PolicyChain {
         }
         out
     }
+
+    fn respond_gmcapi(&mut self, cmd: &IncomingGmcapi) -> Option<GmcapiReply> {
+        self.links.iter_mut().find_map(|p| p.respond_gmcapi(cmd))
+    }
 }
 
 /// The faked GSP: one resettable value.
@@ -988,7 +1042,13 @@ pub struct GspFsm {
     /// Whatever a generation's [`kf_arch::BootSequence`] must remember between
     /// writes goes in here, which means [`GspFsm::device_reset`] clears it for free.
     arch_state: ArchBootState,
-    init_done_posted: bool,
+    /// 起動の返事（`GSP_INIT_DONE` の事象か、GMCAPI の `GSP_INIT` の返事）を、この結びつきに置いた。
+    boot_reply_posted: bool,
+    /// 列 0 の位置の四つの register（615 からの msgq 2.0 で使う）。ゲストが書くのは
+    /// `QUEUE_HEAD`（命令の列の書き位置）と `MSGQ_TAIL`（状態の列の読み位置）、こちらが書くのは
+    /// `QUEUE_TAIL` と `MSGQ_HEAD`（`ogkm-615.78.08: src/nvidia/src/libraries/msgq/msgq.c:293, 371,
+    /// 408, 479`）。位置が共有の記憶にある版では使わない。
+    queue_regs: kf_arch::QueuePointers,
     /// The status stream's next per-message sequence number.
     stat_seq: u32,
     /// The sequence number the next command must carry.
@@ -1126,7 +1186,8 @@ impl GspFsm {
             mailbox_hi: 0,
             boot_args_seen: (false, false),
             arch_state: ArchBootState::default(),
-            init_done_posted: false,
+            boot_reply_posted: false,
+            queue_regs: kf_arch::QueuePointers::default(),
             stat_seq: 0,
             cmd_seq: 0,
             cmd_read_ptr: 0,
@@ -1220,6 +1281,8 @@ impl GspFsm {
             } else {
                 None
             },
+            queue_pointers: (self.abi.msgq.counting() == RingCounting::Monotonic)
+                .then_some(self.queue_regs),
         }
     }
 
@@ -1275,11 +1338,12 @@ impl GspFsm {
             return None;
         }
         let suspended = self.suspended.take();
-        let (stat_seq, cmd_seq, cmd_read_ptr, region_identity) = (
+        let (stat_seq, cmd_seq, cmd_read_ptr, region_identity, queue_regs) = (
             self.stat_seq,
             self.cmd_seq,
             self.cmd_read_ptr,
             self.region_identity,
+            self.queue_regs,
         );
         let refusals = std::mem::take(&mut self.refusals);
         self.device_reset();
@@ -1289,6 +1353,9 @@ impl GspFsm {
         self.cmd_seq = cmd_seq;
         self.cmd_read_ptr = cmd_read_ptr;
         self.region_identity = region_identity;
+        // 位置が register にある版では、保存した生の位置も GSP-RM が戻す状態の一部
+        // （`ogkm-615.78.08: kernel_gsp_tu102.c:466-478` は再開で列を結び直さない）。
+        self.queue_regs = queue_regs;
         self.refusals = refusals;
         Some(Transition::E14)
     }
@@ -1421,6 +1488,13 @@ impl GspFsm {
         if w.reg == Some(kf_arch::gsp::GspReg::GspFalconEngine) {
             self.falcon_engine = Some(val as u32);
         }
+        // msgq 2.0 でゲストが書く二つの位置。呼び鈴の段より先に置く：段が読むのはこの値。
+        // `QUEUE_TAIL` と `MSGQ_HEAD` はこちらの値で、ゲストの書き込みは読み返しを変えない。
+        match w.reg {
+            Some(kf_arch::gsp::GspReg::GspQueueHead(0)) => self.queue_regs.cmd_head = val as u32,
+            Some(kf_arch::gsp::GspReg::GspMsgqTail(0)) => self.queue_regs.msg_tail = val as u32,
+            _ => {}
+        }
         let ctx = self.boot_context();
         let steps = model
             .boot_sequence()
@@ -1482,11 +1556,9 @@ impl GspFsm {
                 // E15 — only a saved PM-suspended life resumes; every other case is the cold
                 // device's own SEC2 traffic (Ada's scrubber) and changes nothing.
                 if matches!(self.phase, BootPhase::Cold | BootPhase::Halted) && self.resumable() {
-                    let mut r = self.resume(ram, policy)?;
+                    let r = self.resume(ram, policy)?;
                     report.transitions.push(Transition::E15);
-                    report.transitions.append(&mut r.transitions);
-                    report.commands.extend(r.commands);
-                    report.unserviced.extend(r.unserviced);
+                    report.merge(r);
                     report.raise_status_irq = true;
                 }
             }
@@ -1522,11 +1594,9 @@ impl GspFsm {
                         u64::from_le_bytes(b)
                     }
                 };
-                let mut r = self.publish(ram, model, policy, gpa)?;
+                let r = self.publish(ram, model, policy, gpa)?;
                 report.transitions.push(Transition::E6);
-                report.transitions.append(&mut r.transitions);
-                report.commands.extend(r.commands);
-                report.unserviced.extend(r.unserviced);
+                report.merge(r);
                 report.raise_status_irq = true;
             }
             BootStep::CommandDoorbell => {
@@ -1621,7 +1691,7 @@ impl GspFsm {
         self.fwsec_image = None;
         self.queue = QueueState::Unbound;
         self.large.reset();
-        self.init_done_posted = false;
+        self.boot_reply_posted = false;
         self.swgen0_pending = false;
         // ★ The batch died with the binding: the queue it was posted into is gone, so the
         // next life must not inherit a gate that this one closed. ⊘ The registry itself is
@@ -1693,16 +1763,29 @@ impl GspFsm {
         })?;
 
         let il = self.abi.init_args;
-        let mut args = vec![0u8; il.min_size];
+        let mut args = vec![0u8; il.min_size()];
         ram.read(args_pa, &mut args)?;
-        let shared_mem_pa = read_u64(&args, il.shared_mem_pa_off)?;
-        let pte_count = read_u32(&args, il.pte_count_off)?;
-        let cmd_off = read_u64(&args, il.cmd_queue_off_off)?;
-        let stat_off = read_u64(&args, il.stat_queue_off_off)?;
+        let shared_mem_pa = read_field(&args, il.shared_mem_pa)?;
+        let pte_count = u32::try_from(read_field(&args, il.pte_count)?).map_err(|_| {
+            GspFault::InitArgFieldWidth {
+                off: il.pte_count.off,
+                bytes: il.pte_count.bytes,
+            }
+        })?;
+        let cmd_off = read_field(&args, il.cmd_queue_off)?;
+        let stat_off = read_field(&args, il.stat_queue_off)?;
+        // 暗号化した列（CC）は扱わない。615 のゲストは旗を立てると要素の後ろに認証の札を足し、
+        // 中身を暗号化する（`ogkm-615.78.08: message_queue_cpu.c:82-86, 554-590`）。
+        if let Some(f) = il.flags {
+            let flags = read_field(&args, f)?;
+            if flags & MESSAGE_QUEUE_INIT_FLAG_ENCRYPTION != 0 {
+                return Err(GspFault::EncryptedQueueRefused { flags });
+            }
+        }
         // GSP-P1, strongest form: on a version that declares the element header size, use
         // the guest's number instead of the version key's.
-        if let Some(off) = il.element_hdr_size_off {
-            let declared = read_u64(&args, off)?;
+        if let Some(f) = il.element_hdr_size {
+            let declared = read_field(&args, f)?;
             let want = self.abi.element.hdr_size() as u64;
             if declared != want {
                 return Err(GspFault::DeclaredHeaderSizeMismatch {
@@ -1725,7 +1808,7 @@ impl GspFsm {
         // Publish the status-queue tx header. The guest's `msgqRxLink` spins on this and
         // nothing else (`GspStatusQueueInit`'s retry loop,
         // `ogkm-610: message_queue_cpu.c:368-390`, `ogkm-580: :346-368` — identical).
-        let hdr = geom.published_header().encode();
+        let hdr = geom.published_header_bytes();
         geom.region().write(ram, stat_off, &hdr)?;
 
         // ★★ Position resets, sequence numbers usually do not — and the exception is
@@ -1875,20 +1958,38 @@ impl GspFsm {
         // ⊘ **Peek, never decode.** No checksum, no validation, no cursor movement — a
         // stale or hostile element must yield a *number*, not a refusal. Both possible
         // answers ("continue", "reset") are safe, so this read cannot fail the boot.
-        let seq_evidence = (|| -> Result<Option<u32>, GspFault> {
-            let count = geom.msg_count();
-            let w = geom.region().read_u32(ram, geom.cmd_write_ptr_off())?;
-            if w == 0 {
-                return Ok(None);
+        //
+        // ★ msgq 2.0（615 から）の要素には `seqNum` が無い。代わりに書き位置が増え続ける数で、
+        // `msgqTxCreate` だけが 0 に戻す（`ogkm-615.78.08: msgq.c:80-180`）。だから同じ列なら
+        // `QUEUE_HEAD` はこちらの読み位置から列の長さの内にあり、新しい列なら 0 から始まる。
+        let count = geom.msg_count();
+        let (evidence, same_instance) = match geom.counting() {
+            RingCounting::Modular => {
+                let seq_evidence = (|| -> Result<Option<u32>, GspFault> {
+                    let w = self.cmd_write_ptr(ram, &geom)?;
+                    if w == 0 {
+                        return Ok(None);
+                    }
+                    let last = count.slot(w.wrapping_sub(1));
+                    let mut buf = vec![0u8; geom.element_size() as usize];
+                    geom.region()
+                        .read(ram, geom.cmd_element_off(last), &mut buf)?;
+                    peek_seq_num(&self.abi.element, &buf)
+                })()
+                .unwrap_or(None);
+                (
+                    format!("seq_last={seq_evidence:?}"),
+                    seq_evidence.is_some_and(|s| s.wrapping_add(1) == self.cmd_seq),
+                )
             }
-            let last = count.slot(w.wrapping_sub(1));
-            let mut buf = vec![0u8; geom.element_size() as usize];
-            geom.region()
-                .read(ram, geom.cmd_element_off(last), &mut buf)?;
-            Ok(Some(peek_seq_num(&self.abi.element, &buf)?))
-        })()
-        .unwrap_or(None);
-        let same_instance = seq_evidence.is_some_and(|s| s.wrapping_add(1) == self.cmd_seq);
+            RingCounting::Monotonic => {
+                let head = self.queue_regs.cmd_head;
+                (
+                    format!("queue_head={head} cmd_read_ptr={}", self.cmd_read_ptr),
+                    head != 0 && head.wrapping_sub(self.cmd_read_ptr) <= count.get(),
+                )
+            }
+        };
 
         // ★ The GPA is kept ONLY as a cross-check, because a publish where the two
         // disagree IS PC-D7 happening live — the case that used to wedge the GPU silently
@@ -1897,7 +1998,7 @@ impl GspFsm {
         // in 580 does and which we would want to hear about immediately.
         let gpa_same = self.region_identity == Some(shared_mem_pa);
         eprintln!(
-            "kayfabe: GSP-PUBLISH gpa=0x{shared_mem_pa:x} gpa_same={gpa_same} seq_last={seq_evidence:?} \
+            "kayfabe: GSP-PUBLISH gpa=0x{shared_mem_pa:x} gpa_same={gpa_same} {evidence} \
              cmd_seq={} ⇒ same_instance={same_instance}{}",
             self.cmd_seq,
             if gpa_same == same_instance {
@@ -1911,36 +2012,45 @@ impl GspFsm {
             self.stat_seq = 0;
             self.cmd_seq = 0;
             self.cmd_read_ptr = 0;
+            self.queue_regs.cmd_tail = 0;
         }
+        // 状態の列は結び直すたびに新しい（公開した見出しの書き位置も 0）。
+        self.queue_regs.msg_head = 0;
         self.region_identity = Some(shared_mem_pa);
-        let count = geom.msg_count();
-        let peer_read_at_bind = geom.region().read_u32(ram, geom.peer_stat_read_ptr_off())?;
+        let peer_read_at_bind = self.peer_stat_read_ptr(ram, &geom)?;
+        let counting = geom.counting();
+        // `slot` is `% msgCount`, so a carried position can never name a slot the new
+        // geometry does not have. Same-instance implies the same geometry, so in the
+        // reachable case it is the identity. 増え続ける数の位置はそのまま持ち越す。
+        let read_ptr = match counting {
+            RingCounting::Modular => count.slot(self.cmd_read_ptr).index(),
+            RingCounting::Monotonic => self.cmd_read_ptr,
+        };
         self.queue = QueueState::Bound(QueueBinding {
             geom,
-            stat: TxCursor::fresh(count),
-            // `slot` is `% msgCount`, so a carried position can never name a slot the new
-            // geometry does not have. Same-instance implies the same geometry, so in the
-            // reachable case it is the identity.
-            cmd: RxCursor {
-                read_ptr: count.slot(self.cmd_read_ptr).index(),
-            },
+            stat: TxCursor::fresh(count, counting),
+            cmd: RxCursor { read_ptr },
             peer_read_at_bind,
             resume_mark: None,
         });
         // ★ 2026-10-14: a publish is a new queue instance — a suspended life is not resumed.
         self.suspended = None;
         self.pm_suspend = false;
-        self.init_done_posted = false;
+        self.boot_reply_posted = false;
 
-        let init_done = OutgoingRpc {
-            function: self.abi.rpc.codes.gsp_init_done,
-            sequence: 0,
-            rpc_result: 0,
-            rpc_result_private: 0,
-            payload: Vec::new(),
-        };
-        self.post(ram, &init_done)?;
-        self.init_done_posted = true;
+        // 615 からは起動の返事は事象でなく、ゲストの `GSP_INIT` への返事
+        // （`ogkm-615.78.08: kernel_gsp_tu102.c:466-475`）。
+        if self.abi.boot_wire() == GspBootWire::InitDoneEvent {
+            let init_done = OutgoingRpc {
+                function: self.abi.rpc.codes.gsp_init_done,
+                sequence: 0,
+                rpc_result: 0,
+                rpc_result_private: 0,
+                payload: Vec::new(),
+            };
+            self.post(ram, &init_done)?;
+            self.boot_reply_posted = true;
+        }
 
         // ★★ B4 — drain the backlog the bind inherited, without waiting for a doorbell.
         //
@@ -1982,11 +2092,7 @@ impl GspFsm {
         let Some(mut binding) = self.suspended.take() else {
             return Ok(ServiceReport::default());
         };
-        let mark = match binding
-            .geom
-            .region()
-            .read_u32(ram, binding.geom.peer_stat_read_ptr_off())
-        {
+        let mark = match self.peer_stat_read_ptr(ram, &binding.geom) {
             Ok(v) => v,
             Err(e) => {
                 self.suspended = Some(binding);
@@ -1995,27 +2101,46 @@ impl GspFsm {
         };
         binding.resume_mark = Some(mark);
         binding.cmd = RxCursor {
-            read_ptr: binding.geom.msg_count().slot(self.cmd_read_ptr).index(),
+            read_ptr: match binding.geom.counting() {
+                RingCounting::Modular => binding.geom.msg_count().slot(self.cmd_read_ptr).index(),
+                RingCounting::Monotonic => self.cmd_read_ptr,
+            },
         };
         self.queue = QueueState::Bound(binding);
         self.pm_suspend = false;
         self.fw_halted_after_suspend = false;
         self.phase = BootPhase::Booted;
         self.events_outstanding = false;
-        self.init_done_posted = false;
+        self.boot_reply_posted = false;
         eprintln!(
             "kayfabe: GSP-RESUME the saved binding restored (no publish): stat_seq={} cmd_seq={} cmd_read_ptr={} peer_stat_read={mark}",
             self.stat_seq, self.cmd_seq, self.cmd_read_ptr
         );
-        let init_done = OutgoingRpc {
-            function: self.abi.rpc.codes.gsp_init_done,
-            sequence: 0,
-            rpc_result: 0,
-            rpc_result_private: 0,
-            payload: Vec::new(),
-        };
-        self.post(ram, &init_done)?;
-        self.init_done_posted = true;
+        match self.abi.boot_wire() {
+            GspBootWire::InitDoneEvent => {
+                let init_done = OutgoingRpc {
+                    function: self.abi.rpc.codes.gsp_init_done,
+                    sequence: 0,
+                    rpc_result: 0,
+                    rpc_result_private: 0,
+                    payload: Vec::new(),
+                };
+                self.post(ram, &init_done)?;
+            }
+            // 615 から：`GSP_RESUME_DONE` の事象（`gmcapiGspResumeDone`、
+            // `ogkm-615.78.08: kernel_gsp.c:7101-7123`。`flags` の D3HOT は立てない）。
+            GspBootWire::Gmcapi => {
+                let header = GmcapiHeader {
+                    command: kf_abi::gmcapi::CMD_GSP_RESUME_DONE,
+                    size: 0,
+                    sequence: 0,
+                    status_or_max: 0,
+                };
+                let data = [0u8; kf_abi::gmcapi::RESUME_DONE_PARAMS_BYTES];
+                self.post_gmcapi(ram, &header.encode_with(&data))?;
+            }
+        }
+        self.boot_reply_posted = true;
         // As at a publish: whatever the guest queued before the resume is served now.
         self.service_command_queue(ram, policy)
     }
@@ -2096,9 +2221,7 @@ impl GspFsm {
         // by message, so this always publishes exactly what we actually consumed — never
         // more. Both results are carried and the DRAIN's is reported first, because the
         // drain's fault is the diagnosis and a failure to publish is a consequence.
-        let ack = geom
-            .region()
-            .write_u32(ram, geom.cmd_read_ptr_ack_off(), self.cmd_read_ptr);
+        let ack = self.publish_cmd_read_ptr(ram, &geom, self.cmd_read_ptr);
         outcome?;
         ack?;
 
@@ -2153,12 +2276,13 @@ impl GspFsm {
         report: &mut ServiceReport,
     ) -> Result<(), GspFault> {
         let count = geom.msg_count();
+        let counting = geom.counting();
         let element_size = geom.element_size();
 
-        let write_ptr = geom.region().read_u32(ram, geom.cmd_write_ptr_off())?;
+        let write_ptr = self.cmd_write_ptr(ram, geom)?;
         let mut read_ptr = self.cmd_read_ptr;
         let mut expect_seq = self.cmd_seq;
-        let mut avail = available_elements(write_ptr, read_ptr, count)?;
+        let mut avail = counting.available(write_ptr, read_ptr, count)?;
 
         while avail > 0 {
             let mut first = vec![0u8; element_size as usize];
@@ -2211,7 +2335,20 @@ impl GspFsm {
                 break;
             }
             let run = self.read_run(ram, geom, read_ptr, len, &first)?;
-            let msg = decode_message(&self.abi.element, &run, len, expect_seq, &self.abi.driver)?;
+            let msg =
+                match decode_frame(&self.abi.element, &run, len, expect_seq, &self.abi.driver)? {
+                    Frame::Rpc(msg) => msg,
+                    Frame::Gmcapi(g) => {
+                        // GMCAPI は RPC の大きな命令の組み立てにも、RPC の `seqNum` にも関わらない。
+                        self.answer_gmcapi(ram, policy, &g, report)?;
+                        let at = read_ptr;
+                        read_ptr = counting.advance(read_ptr, run_elements, count);
+                        avail -= run_elements;
+                        self.commit_command_cursor(read_ptr, expect_seq);
+                        self.mark_seen(ram, geom, at)?;
+                        continue;
+                    }
+                };
             let cmd = RpcCommand::from_incoming(&self.abi.rpc, &msg);
 
             // ★★★ PC-D1: answer FIRST. A `?` here leaves the cursor exactly where it was,
@@ -2251,13 +2388,16 @@ impl GspFsm {
             };
             self.large.commit();
 
-            read_ptr = count.slot(read_ptr + run_elements).index();
+            let at = read_ptr;
+            read_ptr = counting.advance(read_ptr, run_elements, count);
             expect_seq = expect_seq.wrapping_add(1);
             avail -= run_elements;
             self.commit_command_cursor(read_ptr, expect_seq);
             if let Some(c) = consumed {
                 report.commands.push(c);
             }
+            // 印は位置を進めた後：書けなくても、答えた命令を読み直さない。
+            self.mark_seen(ram, geom, at)?;
         }
         Ok(())
     }
@@ -2281,7 +2421,7 @@ impl GspFsm {
         let mut run = vec![0u8; len.elements() as usize * element_size];
         run[..element_size].copy_from_slice(first);
         for i in 1..len.elements() {
-            let slot = geom.msg_count().slot(read_ptr + i);
+            let slot = geom.msg_count().slot(read_ptr.wrapping_add(i));
             let at = i as usize * element_size;
             geom.region().read(
                 ram,
@@ -2417,8 +2557,10 @@ impl GspFsm {
         }
         let cursor = binding.stat;
         if needed > cursor.free_cache {
-            let peer_read = geom.region().read_u32(ram, geom.peer_stat_read_ptr_off())?;
-            let free = free_elements(peer_read, cursor.write_ptr, geom.msg_count())?;
+            let peer_read = self.peer_stat_read_ptr(ram, &geom)?;
+            let free = geom
+                .counting()
+                .free(peer_read, cursor.write_ptr, geom.msg_count())?;
             if needed > free {
                 return Err(GspFault::QueueFull { needed, free });
             }
@@ -2584,6 +2726,104 @@ impl GspFsm {
         Ok(())
     }
 
+    /// GMCAPI の命令に答える（615 から）。ゲストから GSP へ来る命令は `GSP_INIT`（返事を待つ）と
+    /// `GSP_SUSPEND`（送りっぱなし）の二つ（`ogkm-615.78.08: src/nvidia/interface/gmcapi/gmcapi_table.h`）。
+    ///
+    /// ⊘ 知らない命令には返事を置かない。ゲストは待っていない GMCAPI の通知を手元の命令として
+    /// 走らせる（`_kgspRpcDrainOneEvent`、`kernel_gsp.c:1990-2008`）ので、知らない番号への返事は
+    /// ゲストの中で別の命令になりうる。
+    fn answer_gmcapi(
+        &mut self,
+        ram: &mut dyn GuestRam,
+        policy: &mut dyn CommandPolicy,
+        g: &IncomingGmcapi,
+        report: &mut ServiceReport,
+    ) -> Result<(), GspFault> {
+        use kf_abi::gmcapi::{
+            CMD_GSP_INIT, CMD_GSP_SUSPEND, COMMAND_FLAG_RESPONSE, SUSPEND_FLAG_GC6_ENTERING,
+            SUSPEND_FLAG_PM_TRANSITION, SUSPEND_PARAMS_BYTES,
+        };
+        let h = g.header;
+        if h.is_response() {
+            eprintln!(
+                "kf-gsp: GMCAPI の返事 {:#x} seq {} を受けた。こちらは頼みを出さないので捨てる",
+                h.id(),
+                h.sequence
+            );
+            return Ok(());
+        }
+        match h.id() {
+            CMD_GSP_INIT => {
+                // fn 72 の役目：system info を読む側のために残す。
+                if let Some(cell) = &self.system_info {
+                    match crate::sysinfo::image_from_gmcapi(&self.abi.driver, &g.data) {
+                        Ok(image) => {
+                            crate::sysinfo::log_nocat(&self.abi.driver, &image, h.sequence as u32);
+                            cell.store(&image, h.sequence as u32);
+                            self.system_info_current = true;
+                        }
+                        Err(why) => {
+                            eprintln!("kf-gsp: GSP_INIT の system info を読めない：{why}");
+                        }
+                    }
+                }
+                // 返事の大きさの上限はゲストが見出しで渡す（`gpuSendGmcRpc_KERNEL`、
+                // `ogkm-615.78.08: src/nvidia/src/kernel/gpu/gpu.c:7830-7894`）。
+                let max = h.status_or_max as usize;
+                let (status, data) = match policy.respond_gmcapi(g) {
+                    Some(r) if r.data.len() <= max => (r.status, r.data),
+                    Some(r) => {
+                        eprintln!(
+                            "kf-gsp: GSP_INIT の返事 {} バイトはゲストの上限 {max} を越えるので断る",
+                            r.data.len()
+                        );
+                        (NV_ERR_NOT_SUPPORTED, Vec::new())
+                    }
+                    None => (NV_ERR_NOT_SUPPORTED, Vec::new()),
+                };
+                let reply = GmcapiHeader {
+                    command: h.id() | COMMAND_FLAG_RESPONSE,
+                    size: 0,
+                    sequence: h.sequence,
+                    status_or_max: status,
+                };
+                self.post_gmcapi(ram, &reply.encode_with(&data))?;
+                self.boot_reply_posted = true;
+                eprintln!(
+                    "kf-gsp: GMCAPI GSP_INIT seq {} に返事：status {status:#x}、{} バイト",
+                    h.sequence,
+                    data.len()
+                );
+                report.gmcapi.push(GmcapiEvent::GspInit { status });
+            }
+            CMD_GSP_SUSPEND => {
+                // fn 47 の役目。返事は無い。
+                let flags = g
+                    .data
+                    .get(..SUSPEND_PARAMS_BYTES)
+                    .and_then(|b| b.try_into().ok())
+                    .map(u64::from_le_bytes)
+                    .ok_or(GspFault::GmcapiMalformed {
+                        declared: h.size,
+                        have: g.data.len(),
+                    })?;
+                report.gmcapi.push(GmcapiEvent::GspSuspend {
+                    pm: flags & SUSPEND_FLAG_PM_TRANSITION != 0,
+                    gc6: flags & SUSPEND_FLAG_GC6_ENTERING != 0,
+                });
+                self.suspend(report);
+            }
+            other => {
+                eprintln!(
+                    "kf-gsp: 知らない GMCAPI の命令 {other:#x} seq {}（{} バイト）。返事は置かない",
+                    h.sequence,
+                    g.data.len()
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// ★ E9 (and, on a regime whose firmware stops itself, E13) — fn-47 has been answered.
     fn suspend(&mut self, report: &mut ServiceReport) {
         self.phase = BootPhase::Suspending;
@@ -2630,55 +2870,15 @@ impl GspFsm {
         let QueueState::Bound(binding) = &self.queue else {
             return Err(GspFault::QueueNotBound);
         };
-        let geom = binding.geom.clone();
-        let cursor = binding.stat;
-        let count = geom.msg_count();
-        let element_size = geom.element_size();
-
         let run = encode_message(
             &self.abi.element,
             self.abi.rpc.header_version,
-            element_size,
+            binding.geom.element_size(),
             self.abi.element_size_max,
             self.stat_seq,
             rpc,
         )?;
-        let elements = (run.len() / element_size as usize) as u32;
-
-        // The producer's cached free count first, a live read of the peer's pointer only
-        // if the cache is short — `msgqTxSubmitBuffers`' own order
-        // (`ogkm-610: msgq.c:544-547`, `ogkm-580: :545-548` — identical).
-        let mut free = cursor.free_cache;
-        if elements > free {
-            let peer_read = geom.region().read_u32(ram, geom.peer_stat_read_ptr_off())?;
-            free = free_elements(peer_read, cursor.write_ptr, count)?;
-            if elements > free {
-                return Err(GspFault::QueueFull {
-                    needed: elements,
-                    free,
-                });
-            }
-        }
-
-        for i in 0..elements {
-            let slot = count.slot(cursor.write_ptr + i);
-            let at = i as usize * element_size as usize;
-            geom.region().write(
-                ram,
-                geom.stat_element_off(slot),
-                &run[at..at + element_size as usize],
-            )?;
-        }
-        let write_ptr = count.slot(cursor.write_ptr + elements).index();
-        geom.region()
-            .write_u32(ram, geom.stat_write_ptr_off(), write_ptr)?;
-
-        self.stat_seq = self.stat_seq.wrapping_add(1);
-        if let QueueState::Bound(b) = &mut self.queue {
-            b.stat.write_ptr = write_ptr;
-            b.stat.free_cache = free - elements;
-        }
-        self.swgen0_pending = true;
+        self.post_run(ram, &run)?;
         // AFTER successful queue publication and any held-reply patch. Never
         // records a failed/full-queue attempt; it cannot alter the posted RPC.
         if let Some(record) =
@@ -2688,6 +2888,139 @@ impl GspFsm {
             eprintln!("{record}");
         }
         Ok(())
+    }
+
+    /// GMCAPI の一続き（見出しと `data`）を状態の列へ置く。[`GspFsm::post`] と同じ流れの制御。
+    ///
+    /// # Errors
+    ///
+    /// [`GspFsm::post`] と同じ。
+    fn post_gmcapi(&mut self, ram: &mut dyn GuestRam, frame: &[u8]) -> Result<(), GspFault> {
+        let QueueState::Bound(binding) = &self.queue else {
+            return Err(GspFault::QueueNotBound);
+        };
+        let run = encode_gmcapi(
+            &self.abi.element,
+            binding.geom.element_size(),
+            self.abi.element_size_max,
+            frame,
+        )?;
+        self.post_run(ram, &run)
+    }
+
+    /// 符号にした要素の列を状態の列へ書き、書き位置を公開する。
+    fn post_run(&mut self, ram: &mut dyn GuestRam, run: &[u8]) -> Result<(), GspFault> {
+        let QueueState::Bound(binding) = &self.queue else {
+            return Err(GspFault::QueueNotBound);
+        };
+        let geom = binding.geom.clone();
+        let cursor = binding.stat;
+        let count = geom.msg_count();
+        let counting = geom.counting();
+        let element_size = geom.element_size();
+        let elements = (run.len() / element_size as usize) as u32;
+
+        // The producer's cached free count first, a live read of the peer's pointer only
+        // if the cache is short — `msgqTxSubmitBuffers`' own order
+        // (`ogkm-610: msgq.c:544-547`, `ogkm-580: :545-548` — identical).
+        let mut free = cursor.free_cache;
+        if elements > free {
+            let peer_read = self.peer_stat_read_ptr(ram, &geom)?;
+            free = counting.free(peer_read, cursor.write_ptr, count)?;
+            if elements > free {
+                return Err(GspFault::QueueFull {
+                    needed: elements,
+                    free,
+                });
+            }
+        }
+
+        for i in 0..elements {
+            let slot = count.slot(cursor.write_ptr.wrapping_add(i));
+            let at = i as usize * element_size as usize;
+            geom.region().write(
+                ram,
+                geom.stat_element_off(slot),
+                &run[at..at + element_size as usize],
+            )?;
+        }
+        let write_ptr = counting.advance(cursor.write_ptr, elements, count);
+        self.publish_stat_write_ptr(ram, &geom, write_ptr)?;
+
+        self.stat_seq = self.stat_seq.wrapping_add(1);
+        if let QueueState::Bound(b) = &mut self.queue {
+            b.stat.write_ptr = write_ptr;
+            b.stat.free_cache = free - elements;
+        }
+        self.swgen0_pending = true;
+        Ok(())
+    }
+
+    /// ゲストの命令の列の書き位置：共有の記憶か、`QUEUE_HEAD`。
+    fn cmd_write_ptr(&self, ram: &mut dyn GuestRam, geom: &MsgqGeometry) -> Result<u32, GspFault> {
+        match geom.cmd_write_ptr_off() {
+            Some(off) => geom.region().read_u32(ram, off),
+            None => Ok(self.queue_regs.cmd_head),
+        }
+    }
+
+    /// ゲストの状態の列の読み位置：共有の記憶か、`MSGQ_TAIL`。
+    fn peer_stat_read_ptr(
+        &self,
+        ram: &mut dyn GuestRam,
+        geom: &MsgqGeometry,
+    ) -> Result<u32, GspFault> {
+        match geom.peer_stat_read_ptr_off() {
+            Some(off) => geom.region().read_u32(ram, off),
+            None => Ok(self.queue_regs.msg_tail),
+        }
+    }
+
+    /// こちらの命令の列の読み位置を公開する：共有の記憶か、`QUEUE_TAIL`。
+    fn publish_cmd_read_ptr(
+        &mut self,
+        ram: &mut dyn GuestRam,
+        geom: &MsgqGeometry,
+        v: u32,
+    ) -> Result<(), GspFault> {
+        match geom.cmd_read_ptr_ack_off() {
+            Some(off) => geom.region().write_u32(ram, off, v),
+            None => {
+                self.queue_regs.cmd_tail = v;
+                Ok(())
+            }
+        }
+    }
+
+    /// こちらの状態の列の書き位置を公開する：共有の記憶か、`MSGQ_HEAD`。
+    fn publish_stat_write_ptr(
+        &mut self,
+        ram: &mut dyn GuestRam,
+        geom: &MsgqGeometry,
+        v: u32,
+    ) -> Result<(), GspFault> {
+        match geom.stat_write_ptr_off() {
+            Some(off) => geom.region().write_u32(ram, off, v),
+            None => {
+                self.queue_regs.msg_head = v;
+                Ok(())
+            }
+        }
+    }
+
+    /// 読み終えた命令の頭の `mctpMagic` を `SEEN` に書き換える。ゲストが状態の列で行う印と同じ
+    /// （`ogkm-615.78.08: message_queue_cpu.c:740-776`）。615 より前の形には印が無い。
+    fn mark_seen(
+        &self,
+        ram: &mut dyn GuestRam,
+        geom: &MsgqGeometry,
+        read_ptr: u32,
+    ) -> Result<(), GspFault> {
+        let Some((off, seen)) = seen_mark(&self.abi.element) else {
+            return Ok(());
+        };
+        let at = geom.cmd_element_off(geom.msg_count().slot(read_ptr)) + off as u64;
+        geom.region().write_u32(ram, at, seen)
     }
 
     /// Post an unsolicited event.
@@ -2759,12 +3092,9 @@ impl GspFsm {
         // ⚠ Decrement BEFORE servicing, not after. If servicing faults we must not re-enter
         // the same doorbell on every later wake; the inline path lost it to `?` the same way.
         self.pending_command_doorbells -= 1;
-        let (t, mut r) = self.doorbell(ram, policy)?;
+        let (t, r) = self.doorbell(ram, policy)?;
         report.transitions.push(t);
-        report.transitions.append(&mut r.transitions);
-        report.commands.extend(r.commands);
-        report.unserviced.extend(r.unserviced);
-        report.raise_status_irq |= r.raise_status_irq;
+        report.merge(r);
         Ok(report)
     }
 
@@ -3025,7 +3355,7 @@ impl GspFsm {
         ram: &mut dyn GuestRam,
         geom: &MsgqGeometry,
     ) -> Result<bool, GspFault> {
-        let peer_read = geom.region().read_u32(ram, geom.peer_stat_read_ptr_off())?;
+        let peer_read = self.peer_stat_read_ptr(ram, geom)?;
         let QueueState::Bound(b) = &mut self.queue else {
             return Ok(false);
         };
@@ -3046,7 +3376,7 @@ impl GspFsm {
             Some(mark) => peer_read != mark,
             None => linked && peer_read != 0,
         };
-        if self.phase == BootPhase::Booted && self.init_done_posted && drained {
+        if self.phase == BootPhase::Booted && self.boot_reply_posted && drained {
             self.phase = BootPhase::Running;
             return Ok(true);
         }
@@ -3073,6 +3403,18 @@ fn read_u64(bytes: &[u8], off: usize) -> Result<u64, GspFault> {
     Ok(u64::from_le_bytes(b))
 }
 
+/// 初期化の引数の一つの欄を、表の幅（4 か 8）で読む。
+fn read_field(bytes: &[u8], f: kf_abi::versions::InitArgField) -> Result<u64, GspFault> {
+    match f.bytes {
+        8 => read_u64(bytes, f.off),
+        4 => read_u32(bytes, f.off).map(u64::from),
+        _ => Err(GspFault::InitArgFieldWidth {
+            off: f.off,
+            bytes: f.bytes,
+        }),
+    }
+}
+
 fn read_u32(bytes: &[u8], off: usize) -> Result<u32, GspFault> {
     let end = off + 4;
     let slice = bytes.get(off..end).ok_or(GspFault::Truncated {
@@ -3092,7 +3434,8 @@ kf_util::assert_send_sync!(
     ServiceReport,
     Reply,
     GspAbi,
-    InitArgsLayout,
+    GmcapiReply,
+    GmcapiEvent,
     GspFsm,
     EchoOk,
 );
@@ -3101,7 +3444,7 @@ kf_util::assert_send!(dyn CommandPolicy);
 /// Compile-time witness that [`IncomingRpc`] stays reachable from this module's public
 /// surface: the decode path returns it, and a change that drops it from the API would
 /// otherwise only fail at a test.
-const _: fn(&IncomingRpc) -> u32 = |m| m.seq_num;
+const _: fn(&IncomingRpc) -> Option<u32> = |m| m.seq_num;
 
 #[cfg(test)]
 mod holding_a_reply_until_the_refresh_lands {
@@ -3410,35 +3753,19 @@ mod a_life_ends_and_the_next_one_boots {
     //! answers per family are `kf-chip/tests/gsp_teardown.rs`, and the bench half is the
     //! reopen stress lane (`scripts/bench/reopen_stress.sh`).
     use super::*;
-    use crate::element::{ElementLayout, TransportHdr};
-    use crate::ring::MsgqAbi;
-    use crate::rpc::{FunctionCodes, RpcAbi};
+    use crate::rpc::FunctionCodes;
 
     /// A GSP Axis-A bundle for the bench driver. Only its shape matters here: these tests never
     /// decode an element.
     pub(super) fn abi() -> GspAbi {
         let table =
             kf_abi::versions::table_for(kf_abi::versions::BENCH_DRIVER).expect("bench driver");
-        let wire = table.gsp_element_wire();
-        let transport = match wire.transport() {
-            None => TransportHdr::None,
-            Some(t) => TransportHdr::Mctp {
-                header_off: t.header_off,
-                header_word: t.header_word,
-                nvdm_off: t.nvdm_off,
-                nvdm_word: t.nvdm_word,
-            },
-        };
-        let element = ElementLayout::new(
-            wire.hdr_size(),
-            wire.checksum_off(),
-            wire.seqnum_off(),
-            wire.elem_count_off(),
-            transport,
-        )
-        .expect("element layout");
-        let init = table.gsp_init_args_wire();
-        let codes = FunctionCodes {
+        GspAbi::assemble(table, codes()).expect("the bench table assembles")
+    }
+
+    /// The RPC ids these tests send.
+    pub(super) fn codes() -> FunctionCodes {
+        FunctionCodes {
             set_guest_system_info: 1,
             set_guest_system_info_ext: 64,
             free: 10,
@@ -3462,29 +3789,6 @@ mod a_life_ends_and_the_next_one_boots {
             unset_page_directory:
                 kf_abi::generated::matrix::RPC_FUNCTIONS_NV_VGPU_MSG_FUNCTION_UNSET_PAGE_DIRECTORY
                     .everywhere_u32(),
-        };
-        GspAbi {
-            msgq: MsgqAbi {
-                version: 0,
-                msg_size_min: 4096,
-                swap_rx_flag: 1,
-                region_page_size: 4096,
-            },
-            element,
-            rpc: RpcAbi {
-                header_version: 0x0300_0000,
-                codes,
-            },
-            element_size_max: table.gsp_element_size_max(),
-            init_args: InitArgsLayout {
-                shared_mem_pa_off: 0,
-                pte_count_off: 8,
-                cmd_queue_off_off: 16,
-                stat_queue_off_off: 24,
-                min_size: init.min_size(),
-                element_hdr_size_off: init.element_hdr_size_off(),
-            },
-            driver: *table,
         }
     }
 
@@ -4256,23 +4560,29 @@ mod device_reset_from_every_phase {
         fn life(fsm: GspFsm, after: AfterSuspend) -> Dev {
             let il = fsm.abi.init_args;
             let hdr_size = fsm.abi.element.hdr_size() as u64;
-            let swap = fsm.abi.msgq.swap_rx_flag;
+            let wire = fsm.abi.msgq.wire;
+            let swap = match wire.pointers {
+                kf_abi::versions::MsgqPointerWire::InBackingStore { swap_rx_flag, .. } => {
+                    swap_rx_flag
+                }
+                kf_abi::versions::MsgqPointerWire::Registers => 0,
+            };
             let mut ram = Ram::default();
             // the LibOS region array: entry 0 is RMARGS
             ram.put64(ARRAY, RMARGS_ID);
             ram.put64(ARRAY + 8, ARGS);
             // MESSAGE_QUEUE_INIT_ARGUMENTS
-            let mut args = vec![0u8; il.min_size.max(64)];
-            let mut set64 =
-                |off: usize, v: u64| args[off..off + 8].copy_from_slice(&v.to_le_bytes());
-            set64(il.shared_mem_pa_off, REGION);
-            set64(il.cmd_queue_off_off, CMD_OFF);
-            set64(il.stat_queue_off_off, STAT_OFF);
-            if let Some(off) = il.element_hdr_size_off {
-                set64(off, hdr_size);
+            let mut args = vec![0u8; il.min_size().max(64)];
+            let mut set = |f: kf_abi::versions::InitArgField, v: u64| {
+                args[f.off..f.end()].copy_from_slice(&v.to_le_bytes()[..f.bytes]);
+            };
+            set(il.shared_mem_pa, REGION);
+            set(il.cmd_queue_off, CMD_OFF);
+            set(il.stat_queue_off, STAT_OFF);
+            if let Some(f) = il.element_hdr_size {
+                set(f, hdr_size);
             }
-            args[il.pte_count_off..il.pte_count_off + 4]
-                .copy_from_slice(&(REGION_PAGES as u32).to_le_bytes());
+            set(il.pte_count, REGION_PAGES);
             ram.put(ARGS, &args);
             // the region's page table lives in its own first page
             for i in 0..REGION_PAGES {
@@ -4289,7 +4599,7 @@ mod device_reset_from_every_phase {
                 rx_hdr_off: RX_HDR_OFF as u32,
                 entry_off: ELEM as u32,
             };
-            ram.put(REGION + CMD_OFF, &hdr.encode());
+            ram.put(REGION + CMD_OFF, &hdr.encode(&wire));
             // the DMEM image RM patched for FWSEC-FRTS (`a_retry_after_a_failed_boot_…`'s fixture)
             let g = kf_abi::vbios::GENERATED_FWSEC;
             let base = IMAGE + u64::from(g.dmem_phys_base);
@@ -4735,7 +5045,8 @@ mod device_reset_from_every_phase {
             mailbox_hi,
             boot_args_seen,
             arch_state,
-            init_done_posted,
+            boot_reply_posted,
+            queue_regs,
             stat_seq,
             cmd_seq,
             cmd_read_ptr,
@@ -4768,7 +5079,8 @@ mod device_reset_from_every_phase {
             mailbox_hi: hi0,
             boot_args_seen: bs0,
             arch_state: as0,
-            init_done_posted: i0,
+            boot_reply_posted: i0,
+            queue_regs: qr0,
             stat_seq: ss0,
             cmd_seq: cs0,
             cmd_read_ptr: crp0,
@@ -4802,7 +5114,8 @@ mod device_reset_from_every_phase {
         assert_eq!(mailbox_hi, hi0);
         assert_eq!(boot_args_seen, bs0);
         assert_eq!(arch_state, as0);
-        assert_eq!(init_done_posted, i0);
+        assert_eq!(boot_reply_posted, i0);
+        assert_eq!(queue_regs, qr0);
         assert_eq!(stat_seq, ss0);
         assert_eq!(cmd_seq, cs0);
         assert_eq!(cmd_read_ptr, crp0);
@@ -5135,7 +5448,9 @@ mod device_reset_from_every_phase {
             d.ram
                 .read(REGION + STAT_OFF + ELEM + slot * ELEM, &mut buf)
                 .expect("mapped");
-            peek_seq_num(&d.fsm.abi.element, &buf).expect("an element")
+            peek_seq_num(&d.fsm.abi.element, &buf)
+                .expect("an element")
+                .expect("the bench element carries seqNum")
         }
 
         fn stat_wp(d: &mut Dev) -> u32 {
@@ -5353,8 +5668,11 @@ mod device_reset_from_every_phase {
                 .expect("mapped");
             let len =
                 peek_len(&abi.element, &first, ELEM as u32, abi.element_size_max).expect("a reply");
-            let seq = peek_seq_num(&abi.element, &first).expect("seq");
-            let m = decode_message(&abi.element, &first, len, seq, &abi.driver).expect("decodes");
+            let seq = peek_seq_num(&abi.element, &first)
+                .expect("seq")
+                .expect("the bench element carries seqNum");
+            let m = crate::element::decode_message(&abi.element, &first, len, seq, &abi.driver)
+                .expect("decodes");
             (
                 m.envelope.function,
                 m.envelope.sequence,
@@ -5476,7 +5794,9 @@ mod device_reset_from_every_phase {
             d.ram
                 .read(REGION + STAT_OFF + ELEM + (slot % COUNT) * ELEM, &mut buf)
                 .expect("mapped");
-            peek_seq_num(&d.fsm.abi.element, &buf).expect("an element")
+            peek_seq_num(&d.fsm.abi.element, &buf)
+                .expect("an element")
+                .expect("the bench element carries seqNum")
         }
 
         fn deliver(d: &mut Dev, events: &[PostEvent]) -> EventDelivery {
@@ -5606,5 +5926,429 @@ mod device_reset_from_every_phase {
             d.fsm.device_reset();
             assert!(!d.fsm.events_outstanding);
         }
+    }
+}
+
+#[cfg(test)]
+mod msgq_v2_boot {
+    //! 615 からの起動の道：位置は register、要素は MCTP、起動の返事は GMCAPI の `GSP_INIT`。
+    //! FSM を register の書き込みと偽のゲストの記憶で動かし、ゲストの側から見える値を確かめる。
+    use super::a_life_ends_and_the_next_one_boots::codes;
+    use super::*;
+    use crate::ring::TxHeader;
+    use crate::sysinfo::SystemInfoCell;
+    use kf_abi::gmcapi::{
+        CMD_GSP_INIT, CMD_GSP_SUSPEND, COMMAND_FLAG_RESPONSE, SUSPEND_FLAG_PM_TRANSITION, si,
+    };
+    use kf_abi::nvkv::NvkvWriter;
+    use kf_arch::gsp::{
+        BootSequence, BootStageDesc, BootSteps, FalconDma, GspModel, GspReg, LibosRegionLayout,
+    };
+    use std::collections::BTreeMap;
+
+    const OFF_START: u64 = 0x10;
+    const OFF_FW_LOADED: u64 = 0x20;
+    const OFF_ARGS_LO: u64 = 0x40;
+    const OFF_ARGS_HI: u64 = 0x44;
+    const OFF_PUBLISH: u64 = 0x48;
+    // `NV_PGSP_QUEUE_HEAD/TAIL(0)`・`NV_PGSP_MSGQ_HEAD/TAIL(0)`（`tu102/dev_gsp.h:38-49`）。
+    const QUEUE_HEAD0: u64 = 0x0011_0c00;
+    const QUEUE_TAIL0: u64 = 0x0011_0c04;
+    const MSGQ_HEAD0: u64 = 0x0011_0c80;
+    const MSGQ_TAIL0: u64 = 0x0011_0c84;
+    const RMARGS_ID: u64 = 0x0052_4d41_5247_5300;
+
+    const PAGE: u64 = 4096;
+    const ARRAY: u64 = 0x10_0000;
+    const ARGS: u64 = 0x11_0000;
+    const REGION: u64 = 0x20_0000;
+    const ELEM: u64 = PAGE;
+    const COUNT: u64 = 16;
+    const CMD_OFF: u64 = 0x1000;
+    const QSIZE: u64 = ELEM * (1 + COUNT);
+    const STAT_OFF: u64 = CMD_OFF + QSIZE;
+    const REGION_PAGES: u64 = (STAT_OFF + QSIZE) / PAGE;
+
+    struct Seq;
+    impl BootSequence for Seq {
+        fn stages(&self) -> &'static [BootStageDesc] {
+            &[]
+        }
+        fn on_write(
+            &self,
+            _model: &dyn GspModel,
+            w: &RegWrite,
+            _ctx: &BootContext,
+            _state: &mut ArchBootState,
+        ) -> BootSteps {
+            match (w.off, w.reg) {
+                (OFF_START, _) => BootSteps::one(BootStep::StartProcessor),
+                (OFF_FW_LOADED, _) => BootSteps::one(BootStep::FirmwareLoaded),
+                (OFF_ARGS_LO, _) => BootSteps::one(BootStep::BootArgsLo(w.val as u32)),
+                (OFF_ARGS_HI, _) => BootSteps::one(BootStep::BootArgsHi(w.val as u32)),
+                (OFF_PUBLISH, _) => BootSteps::one(BootStep::PublishBootArgs(w.val)),
+                (_, Some(GspReg::GspQueueHead(_))) => BootSteps::one(BootStep::CommandDoorbell),
+                _ => BootSteps::none(),
+            }
+        }
+        fn after_suspend(&self) -> AfterSuspend {
+            AfterSuspend::AwaitsTeardownUcode
+        }
+    }
+
+    struct Model(Seq);
+    impl GspModel for Model {
+        fn decode_reg(&self, bar: u8, off: u64) -> Option<GspReg> {
+            (bar == 0).then_some(())?;
+            match off {
+                QUEUE_HEAD0 => Some(GspReg::GspQueueHead(0)),
+                QUEUE_TAIL0 => Some(GspReg::GspQueueTail(0)),
+                MSGQ_HEAD0 => Some(GspReg::GspMsgqHead(0)),
+                MSGQ_TAIL0 => Some(GspReg::GspMsgqTail(0)),
+                _ => None,
+            }
+        }
+        fn is_startcpu(&self, _value: u64) -> bool {
+            false
+        }
+        fn is_booter_unload(&self, _sec2_mailbox0: u32) -> bool {
+            false
+        }
+        fn is_swgen0_clear(&self, _value: u64) -> bool {
+            false
+        }
+        fn encode(&self, reg: GspReg, o: &GspObservation) -> Option<u64> {
+            let p = o.queue_pointers?;
+            Some(u64::from(match reg {
+                GspReg::GspQueueHead(0) => p.cmd_head,
+                GspReg::GspQueueTail(0) => p.cmd_tail,
+                GspReg::GspMsgqHead(0) => p.msg_head,
+                GspReg::GspMsgqTail(0) => p.msg_tail,
+                _ => return None,
+            }))
+        }
+        fn libos_region_layout(&self) -> LibosRegionLayout {
+            LibosRegionLayout {
+                entry_stride: 24,
+                id_offset: 0,
+                pa_offset: 8,
+                size_offset: 16,
+                max_entries: 4,
+                rmargs_id: RMARGS_ID,
+            }
+        }
+        fn falcon_dma(&self, _bar: u8, _off: u64, _value: u64) -> Option<FalconDma> {
+            None
+        }
+        fn boot_sequence(&self) -> &dyn BootSequence {
+            &self.0
+        }
+    }
+
+    /// `GSP_INIT` には決まった `data` で答え、RPC は本体を返す。
+    struct Answers;
+    impl CommandPolicy for Answers {
+        fn respond(&mut self, cmd: &RpcCommand) -> Option<Reply> {
+            Some(Reply {
+                rpc_result: 0,
+                rpc_result_private: None,
+                body: cmd.payload.clone(),
+            })
+        }
+        fn respond_gmcapi(&mut self, cmd: &IncomingGmcapi) -> Option<GmcapiReply> {
+            (cmd.header.id() == CMD_GSP_INIT).then(|| GmcapiReply {
+                status: 0,
+                data: vec![0xA5; 24],
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct Ram(BTreeMap<u64, u8>);
+    impl Ram {
+        fn put(&mut self, gpa: u64, bytes: &[u8]) {
+            for (i, b) in bytes.iter().enumerate() {
+                self.0.insert(gpa + i as u64, *b);
+            }
+        }
+        fn get(&self, gpa: u64, n: usize) -> Vec<u8> {
+            (0..n as u64)
+                .map(|i| *self.0.get(&(gpa + i)).unwrap_or(&0))
+                .collect()
+        }
+    }
+    impl GuestRam for Ram {
+        fn read(&mut self, gpa: u64, buf: &mut [u8]) -> Result<(), crate::fault::RamRefused> {
+            for (i, o) in buf.iter_mut().enumerate() {
+                *o = *self.0.get(&(gpa + i as u64)).unwrap_or(&0);
+            }
+            Ok(())
+        }
+        fn write(&mut self, gpa: u64, bytes: &[u8]) -> Result<(), crate::fault::RamRefused> {
+            self.put(gpa, bytes);
+            Ok(())
+        }
+    }
+
+    struct Dev {
+        fsm: GspFsm,
+        ram: Ram,
+        model: Model,
+        policy: Answers,
+        /// ゲストの命令の列の書き位置（増え続ける数）。
+        head: u32,
+    }
+
+    impl Dev {
+        fn new(cell: &SystemInfoCell) -> Dev {
+            let v = kf_abi::DriverVersion::parse("615.78.08").expect("a version");
+            let table = kf_abi::versions::table_for(v).expect("615.78.08 has a table");
+            let abi = GspAbi::assemble(table, codes()).expect("615 assembles");
+            let fsm = GspFsm::new(abi).with_system_info_cell(cell.clone());
+            let mut ram = Ram::default();
+            ram.put(ARRAY, &RMARGS_ID.to_le_bytes());
+            ram.put(ARRAY + 8, &ARGS.to_le_bytes());
+            let il = abi.init_args;
+            let mut args = vec![0u8; il.min_size()];
+            let mut set = |f: kf_abi::versions::InitArgField, v: u64| {
+                args[f.off..f.end()].copy_from_slice(&v.to_le_bytes()[..f.bytes]);
+            };
+            set(il.shared_mem_pa, REGION);
+            set(il.pte_count, REGION_PAGES);
+            set(il.cmd_queue_off, CMD_OFF);
+            set(il.stat_queue_off, STAT_OFF);
+            set(
+                il.element_hdr_size.expect("615 declares it"),
+                abi.element.hdr_size() as u64,
+            );
+            ram.put(ARGS, &args);
+            for i in 0..REGION_PAGES {
+                ram.put(REGION + i * 8, &(REGION + i * PAGE).to_le_bytes());
+            }
+            let wire = abi.msgq.wire;
+            let hdr = TxHeader {
+                version: wire.version.value,
+                size: QSIZE as u32,
+                msg_size: ELEM as u32,
+                msg_count: COUNT as u32,
+                entry_off: ELEM as u32,
+                ..TxHeader::default()
+            };
+            ram.put(REGION + CMD_OFF, &hdr.encode(&wire));
+            Dev {
+                fsm,
+                ram,
+                model: Model(Seq),
+                policy: Answers,
+                head: 0,
+            }
+        }
+
+        fn write(&mut self, off: u64, val: u64) -> ServiceReport {
+            self.fsm
+                .mmio_write_with(&mut self.ram, &self.model, &mut self.policy, 0, off, val)
+                .expect("the write is accepted")
+        }
+
+        fn read(&self, off: u64) -> u64 {
+            self.fsm
+                .mmio_read_with(&self.model, 0, off)
+                .expect("a queue register")
+                .expect("served")
+        }
+
+        /// ゲストの送り：要素を書き、`QUEUE_HEAD` を進め、呼び鈴を働き手が処理する。
+        fn send(&mut self, run: &[u8]) -> ServiceReport {
+            let n = (run.len() as u64) / ELEM;
+            for i in 0..n {
+                let slot = (u64::from(self.head) + i) % COUNT;
+                let from = (i * ELEM) as usize;
+                self.ram.put(
+                    REGION + CMD_OFF + ELEM + slot * ELEM,
+                    &run[from..from + ELEM as usize],
+                );
+            }
+            self.head += n as u32;
+            let mut r = self.write(QUEUE_HEAD0, u64::from(self.head));
+            r.merge(
+                self.fsm
+                    .service_one_deferred_command(&mut self.ram, &mut self.policy)
+                    .expect("serviced"),
+            );
+            r
+        }
+
+        fn send_gmcapi(
+            &mut self,
+            command: u32,
+            sequence: u64,
+            max: u32,
+            data: &[u8],
+        ) -> ServiceReport {
+            let abi = self.fsm.abi;
+            let h = GmcapiHeader {
+                command,
+                size: 0,
+                sequence,
+                status_or_max: max,
+            };
+            let run = encode_gmcapi(
+                &abi.element,
+                ELEM as u32,
+                abi.element_size_max,
+                &h.encode_with(data),
+            )
+            .expect("fits");
+            self.send(&run)
+        }
+
+        /// 状態の列の区画 `slot` の中身。
+        fn reply_at(&self, slot: u64) -> Frame {
+            let abi = self.fsm.abi;
+            let first = self
+                .ram
+                .get(REGION + STAT_OFF + ELEM + slot * ELEM, ELEM as usize);
+            let len =
+                peek_len(&abi.element, &first, ELEM as u32, abi.element_size_max).expect("a reply");
+            decode_frame(&abi.element, &first, len, 0, &abi.driver).expect("decodes")
+        }
+    }
+
+    #[test]
+    fn a_615_guest_boots_through_gsp_init_and_suspends_through_gmcapi() {
+        let cell = SystemInfoCell::new();
+        let mut d = Dev::new(&cell);
+        d.write(OFF_START, 1);
+        d.write(OFF_FW_LOADED, 1);
+        d.write(OFF_ARGS_LO, ARRAY & 0xffff_ffff);
+        d.write(OFF_ARGS_HI, ARRAY >> 32);
+        let r = d.write(OFF_PUBLISH, ARRAY);
+        assert!(r.transitions.contains(&Transition::E6), "{r:?}");
+
+        // 公開した状態の列の見出しはゲストの命令の列の見出しと同じで、事象は置かない。
+        let wire = d.fsm.abi.msgq.wire;
+        assert_eq!(
+            d.ram.get(REGION + STAT_OFF, wire.header_bytes),
+            d.ram.get(REGION + CMD_OFF, wire.header_bytes)
+        );
+        assert_eq!(d.read(MSGQ_HEAD0), 0, "INIT_DONE は 615 には無い");
+
+        // ゲストの `msgqRxLink` と `GSP_INIT`。
+        d.write(MSGQ_TAIL0, 0);
+        let mut w = NvkvWriter::new();
+        w.seq64(0, si::CONSOLE_MEM_SIZE, &[0x80_0000, 0])
+            .seq64(0, si::SYS_TIMER_OFFSET_NS, &[1234])
+            .seq64(
+                0,
+                si::PLATFORM_FLAGS,
+                &[1 << si::PLATFORM_FLAGS_GSP_NOCAT_ENABLED_BIT],
+            );
+        let r = d.send_gmcapi(CMD_GSP_INIT, 7, 48 * 1024, &w.to_bytes());
+        assert_eq!(r.gmcapi, vec![GmcapiEvent::GspInit { status: 0 }]);
+        assert_eq!(d.read(QUEUE_TAIL0), 1, "命令を一つ読んだ");
+        assert_eq!(d.read(MSGQ_HEAD0), 1, "返事を一つ置いた");
+        let Frame::Gmcapi(g) = d.reply_at(0) else {
+            panic!("GMCAPI の返事でない");
+        };
+        assert_eq!(g.header.command, CMD_GSP_INIT | COMMAND_FLAG_RESPONSE);
+        assert_eq!(g.header.sequence, 7);
+        assert_eq!(g.header.status_or_max, 0);
+        assert_eq!(g.data, vec![0xA5; 24]);
+        // 読み終えた命令には `SEEN` の印。
+        let (off, seen) = seen_mark(&d.fsm.abi.element).expect("615 は印を持つ");
+        let at = REGION + CMD_OFF + ELEM + off as u64;
+        assert_eq!(d.ram.get(at, 4), seen.to_le_bytes());
+
+        // system info は fn 72 の本体と同じ形で読める。
+        let layout = kf_abi::matrix::Resolved::of(
+            &kf_abi::generated::matrix::GSPSYSTEMINFO,
+            d.fsm.abi.driver.driver_version(),
+        )
+        .expect("615 の GspSystemInfo");
+        let stored = cell.latest().expect("GSP_INIT が残した");
+        let field = |p: &'static str| {
+            let r = layout
+                .need(p)
+                .expect("a field")
+                .range()
+                .expect("not a bitfield");
+            stored.bytes[r]
+                .iter()
+                .rev()
+                .fold(0u64, |a, &x| (a << 8) | u64::from(x))
+        };
+        assert_eq!(field("consoleMemSize"), 0x80_0000);
+        assert_eq!(field("sysTimerOffsetNs"), 1234);
+        assert_eq!(field("bGspNocatEnabled"), 1);
+        assert!(d.fsm.has_current_system_info());
+
+        // ゲストが返事を読み、次の RPC を送ると Running へ進む。RPC の要素にも seqNum は無い。
+        d.write(MSGQ_TAIL0, 1);
+        let abi = d.fsm.abi;
+        let rpc = OutgoingRpc {
+            function: abi.rpc.codes.set_guest_system_info,
+            sequence: 1,
+            rpc_result: 0,
+            rpc_result_private: 0,
+            payload: vec![3; 16],
+        };
+        let run = encode_message(
+            &abi.element,
+            abi.rpc.header_version,
+            ELEM as u32,
+            abi.element_size_max,
+            0,
+            &rpc,
+        )
+        .expect("fits");
+        let r = d.send(&run);
+        assert!(r.transitions.contains(&Transition::Running), "{r:?}");
+        let Frame::Rpc(m) = d.reply_at(1) else {
+            panic!("RPC の返事でない");
+        };
+        assert_eq!(m.seq_num, None);
+        assert_eq!(m.envelope.sequence, 1);
+        assert_eq!(d.read(MSGQ_HEAD0), 2);
+
+        // `GSP_SUSPEND` は fn 47 の代わりで、返事は無い。
+        d.write(MSGQ_TAIL0, 2);
+        let r = d.send_gmcapi(
+            CMD_GSP_SUSPEND,
+            8,
+            0,
+            &SUSPEND_FLAG_PM_TRANSITION.to_le_bytes(),
+        );
+        assert_eq!(
+            r.gmcapi,
+            vec![GmcapiEvent::GspSuspend {
+                pm: true,
+                gc6: false
+            }]
+        );
+        assert!(r.transitions.contains(&Transition::E9), "{r:?}");
+        assert_eq!(d.read(MSGQ_HEAD0), 2, "返事は置かない");
+        assert_eq!(d.fsm.phase(), BootPhase::Suspending);
+    }
+
+    #[test]
+    fn an_encrypted_queue_is_refused_by_name() {
+        let cell = SystemInfoCell::new();
+        let mut d = Dev::new(&cell);
+        let f = d.fsm.abi.init_args.flags.expect("615 has flags");
+        let mut b = vec![0u8; f.bytes];
+        b[0] = MESSAGE_QUEUE_INIT_FLAG_ENCRYPTION as u8;
+        d.ram.put(ARGS + f.off as u64, &b);
+        d.write(OFF_START, 1);
+        d.write(OFF_FW_LOADED, 1);
+        d.write(OFF_ARGS_LO, ARRAY & 0xffff_ffff);
+        d.write(OFF_ARGS_HI, ARRAY >> 32);
+        let e = d
+            .fsm
+            .mmio_write_with(&mut d.ram, &d.model, &mut d.policy, 0, OFF_PUBLISH, ARRAY)
+            .expect_err("refused");
+        assert!(
+            matches!(e, GspFault::EncryptedQueueRefused { flags: 1 }),
+            "{e:?}"
+        );
     }
 }

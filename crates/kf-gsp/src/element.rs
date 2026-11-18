@@ -60,6 +60,10 @@
 //! both conventions.
 
 use crate::fault::{GspFault, LayoutError};
+use kf_abi::versions::{
+    GspElementWire, GspMctpFraming, GspTransportWords, MCTP_MAGIC, MCTP_MAGIC_SEEN,
+    NVDM_TYPE_GMCAPI, NVDM_TYPE_RM_RPC,
+};
 use kf_abi::view::RpcEnvelope;
 
 /// The transport headers an element carries in front of the RPC envelope.
@@ -108,51 +112,72 @@ pub enum TransportHdr {
 /// Validated at construction: every field must fit inside the header and none may
 /// overlap. An `ElementLayout` that cannot describe a real element is unconstructible,
 /// so no decode path has to re-check it.
+///
+/// 615 からの形は `checkSum` と `seqNum` を持たず、`mctpMagic`・`mctpPayloadSize` と中身の大きさの
+/// 欄（[`GspMctpFraming`]）を持つ。どの欄があるかは測った表から来る（[`ElementLayout::from_wire`]）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ElementLayout {
     hdr_size: usize,
-    checksum_off: usize,
-    seqnum_off: usize,
+    checksum_off: Option<usize>,
+    seqnum_off: Option<usize>,
     elem_count_off: Option<usize>,
     transport: TransportHdr,
+    framing: Option<GspMctpFraming>,
+}
+
+/// 要素の中身の種類。NVDM の型で分かれる（`ogkm-615.78.08:
+/// src/nvidia/arch/nvalloc/common/inc/nvdm_format.h:62-63`）。615 より前の列は RPC だけを運ぶ。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameKind {
+    /// RM の RPC（`rpc_message_header_v` とその後）。
+    Rpc,
+    /// GMCAPI（`GMCAPI_HEADER` とその後）。
+    Gmcapi,
+}
+
+impl FrameKind {
+    fn nvdm_type(self) -> u32 {
+        match self {
+            FrameKind::Rpc => NVDM_TYPE_RM_RPC,
+            FrameKind::Gmcapi => NVDM_TYPE_GMCAPI,
+        }
+    }
 }
 
 impl ElementLayout {
-    /// Describe an element header.
+    /// 測った表の形 [`GspElementWire`] から作る。
     ///
-    /// `hdr_size` is the **effective** header size. ★ The two tags reach it differently and
-    /// both readings land here as one value:
-    ///
-    /// - **610** — a runtime `queueElementHdrSize`,
-    ///   `NV_OFFSETOF(GSP_MSG_QUEUE_ELEMENT, payload)` **plus**
-    ///   `sizeof(GSP_MSG_QUEUE_ENCRYPTION_TAG)` where CC is on
-    ///   (`ogkm-610: message_queue_cpu.c:82-86`), and also declared to us in the guest's
-    ///   init args.
-    /// - **580** — a compile-time `NV_OFFSETOF(GSP_MSG_QUEUE_ELEMENT, rpc)` = 48, with the
-    ///   CC `authTagBuffer`/`aadBuffer` *inside* that header rather than appended to it
-    ///   (`ogkm-580: message_queue_priv.h:43-51, 93`), so there is nothing to fold in and
-    ///   the size does not vary with CC at all.
-    ///
-    /// It is a computed value at the ABI seam, never a constant here, which is what keeps
-    /// CC from needing a second code path on the version that does vary.
+    /// `hdr_size` is the **effective** header size. ★ The tags reach it differently and
+    /// every reading lands here as one value: 610 and 615 declare a runtime
+    /// `queueElementHdrSize` (`ogkm-610: message_queue_cpu.c:82-86`,
+    /// `ogkm-615.78.08: message_queue_cpu.c:84-89`), 580 uses the compile-time
+    /// `NV_OFFSETOF(GSP_MSG_QUEUE_ELEMENT, rpc)` = 48 (`ogkm-580: message_queue_priv.h:43-51, 93`).
     ///
     /// # Errors
     ///
     /// [`LayoutError`] if a field escapes the header or two fields overlap.
-    pub fn new(
-        hdr_size: usize,
-        checksum_off: usize,
-        seqnum_off: usize,
-        elem_count_off: Option<usize>,
-        transport: TransportHdr,
-    ) -> Result<ElementLayout, LayoutError> {
+    pub fn from_wire(wire: GspElementWire) -> Result<ElementLayout, LayoutError> {
+        let transport = match wire.transport() {
+            None => TransportHdr::None,
+            Some(t) => TransportHdr::Mctp {
+                header_off: t.header_off,
+                header_word: t.header_word,
+                nvdm_off: t.nvdm_off,
+                nvdm_word: t.nvdm_word,
+            },
+        };
+        let hdr_size = wire.hdr_size();
         if hdr_size < 8 {
             return Err(LayoutError::HeaderTooSmall { hdr_size });
         }
-        let mut fields = vec![checksum_off, seqnum_off];
-        if let Some(o) = elem_count_off {
-            fields.push(o);
-        }
+        let mut fields: Vec<usize> = [
+            wire.checksum_off(),
+            wire.seqnum_off(),
+            wire.elem_count_off(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
         if let TransportHdr::Mctp {
             header_off,
             nvdm_off,
@@ -161,6 +186,14 @@ impl ElementLayout {
         {
             fields.push(header_off);
             fields.push(nvdm_off);
+        }
+        if let Some(f) = wire.framing() {
+            fields.extend([
+                f.magic_off,
+                f.payload_size_off,
+                f.nvdm_payload_size_off,
+                f.nvdm_reserved_off,
+            ]);
         }
         for &o in &fields {
             if o + 4 > hdr_size {
@@ -179,10 +212,11 @@ impl ElementLayout {
         }
         Ok(ElementLayout {
             hdr_size,
-            checksum_off,
-            seqnum_off,
-            elem_count_off,
+            checksum_off: wire.checksum_off(),
+            seqnum_off: wire.seqnum_off(),
+            elem_count_off: wire.elem_count_off(),
             transport,
+            framing: wire.framing(),
         })
     }
 
@@ -192,15 +226,15 @@ impl ElementLayout {
         self.hdr_size
     }
 
-    /// Byte offset of `checkSum`.
+    /// `checkSum` の位置。615 からは無い。
     #[must_use]
-    pub fn checksum_off(&self) -> usize {
+    pub fn checksum_off(&self) -> Option<usize> {
         self.checksum_off
     }
 
-    /// Byte offset of `seqNum`.
+    /// `seqNum` の位置。615 からは無い。
     #[must_use]
-    pub fn seqnum_off(&self) -> usize {
+    pub fn seqnum_off(&self) -> Option<usize> {
         self.seqnum_off
     }
 
@@ -221,6 +255,26 @@ impl ElementLayout {
     pub fn transport(&self) -> TransportHdr {
         self.transport
     }
+
+    /// 615 からの枠。
+    #[must_use]
+    pub fn framing(&self) -> Option<GspMctpFraming> {
+        self.framing
+    }
+}
+
+fn read_u32_at(buf: &[u8], at: usize) -> Result<u32, GspFault> {
+    let bytes = buf.get(at..at + 4).ok_or(GspFault::Truncated {
+        need: at + 4,
+        have: buf.len(),
+    })?;
+    let mut b = [0u8; 4];
+    b.copy_from_slice(bytes);
+    Ok(u32::from_le_bytes(b))
+}
+
+fn put_u32(buf: &mut [u8], at: usize, v: u32) {
+    buf[at..at + 4].copy_from_slice(&v.to_le_bytes());
 }
 
 /// `gspMsgQueueBytesToElements` — `ceil(bytes / elementSizeMin)`
@@ -302,7 +356,8 @@ pub fn checksum32(bytes: &[u8], len: usize) -> u32 {
 /// a strict tightening of 610's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MsgLen {
-    rpc_length: u32,
+    /// 中身（RPC なら `rpc.length`、GMCAPI なら見出しと `data` を合わせた長さ）。
+    body_len: u32,
     msg_len: u32,
     elements: u32,
     /// ★ Kept rather than recomputed: `elements` is a CEIL of `msg_len`, so the element
@@ -314,13 +369,14 @@ pub struct MsgLen {
 }
 
 impl MsgLen {
-    /// Validate a declared `rpc.length` against the transport's bounds.
+    /// Validate a declared body length (`rpc.length`, or the GMCAPI frame's whole length)
+    /// against the transport's bounds.
     ///
     /// # Errors
     ///
     /// [`GspFault::MsgLenOutOfRange`].
     pub fn new(
-        rpc_length: u32,
+        body_len: u32,
         layout: &ElementLayout,
         element_size_min: u32,
         element_size_max: u32,
@@ -328,29 +384,30 @@ impl MsgLen {
         let hdr = u32::try_from(layout.hdr_size()).unwrap_or(u32::MAX);
         let envelope = u32::try_from(RpcEnvelope::SIZE).unwrap_or(u32::MAX);
         let max = element_size_max.saturating_sub(hdr);
-        if rpc_length < envelope || rpc_length > max {
+        if body_len < envelope || body_len > max {
             return Err(GspFault::MsgLenOutOfRange {
-                declared: rpc_length,
+                declared: body_len,
                 min: envelope,
                 max,
             });
         }
-        let msg_len = hdr.saturating_add(rpc_length);
+        let msg_len = hdr.saturating_add(body_len);
         Ok(MsgLen {
-            rpc_length,
+            body_len,
             msg_len,
             elements: bytes_to_elements(msg_len, element_size_min),
             element_size_min,
         })
     }
 
-    /// The declared `rpc.length`.
+    /// 中身の長さ（RPC なら `rpc.length`）。
     #[must_use]
-    pub fn rpc_length(self) -> u32 {
-        self.rpc_length
+    pub fn body_len(self) -> u32 {
+        self.body_len
     }
 
-    /// `queueElementHdrSize + rpc.length` — the checksum's coverage.
+    /// `queueElementHdrSize + body` — the checksum's coverage, and at 615 the
+    /// `mctpPayloadSize` the element declares.
     #[must_use]
     pub fn msg_len(self) -> u32 {
         self.msg_len
@@ -438,18 +495,19 @@ fn encode_envelope(out: &mut [u8], header_version: u32, rpc: &OutgoingRpc, lengt
 /// with every fixed field and a checksum that folds the whole thing to zero.
 ///
 /// The steps are the driver's own send path (`ogkm-610: message_queue_cpu.c:487-546`,
-/// `ogkm-580: :465-520`): bound the length, zero-pad, stamp `seqNum`, zero `checkSum`,
-/// fold, store. ★ The one step that is version-shaped is the third: 610 fills the
-/// **transport headers** there (`ogkm-610: :505-512`) and 580 stamps **`elemCount`**
-/// instead (`ogkm-580: :481-483`). The `if let` over [`TransportHdr`] and the `if let` over
-/// [`ElementLayout::elem_count_off`] below are precisely those two arms, which is why this
-/// one encoder serves both without a version branch.
+/// `ogkm-580: :465-520`, `ogkm-615.78.08: :483-543`): bound the length, zero-pad, fill the
+/// version-shaped fields, then the checksum where there is one. 610 fills the **transport
+/// headers** (`ogkm-610: :505-512`), 580 stamps **`elemCount`** (`ogkm-580: :481-483`), 615
+/// fills `mctpMagic`・`mctpPayloadSize`・NVDM の型・中身の大きさ and has neither `seqNum` nor
+/// `checkSum` (`ogkm-615.78.08: :501-543`). Each `if let` below is one of those arms, which
+/// is why one encoder serves every version without a version branch.
 ///
 /// # Errors
 ///
-/// [`GspFault::MsgLenOutOfRange`] if the payload does not fit the transport, or
+/// [`GspFault::MsgLenOutOfRange`] if the payload does not fit the transport,
 /// [`GspFault::ElementCountOutOfRange`] if the run would overrun the guest's receive
-/// staging buffer ([`max_elements`]).
+/// staging buffer ([`max_elements`]), or [`GspFault::UnexpectedNvdmType`] for a GMCAPI frame
+/// on a layout that cannot carry one.
 pub fn encode_message(
     layout: &ElementLayout,
     header_version: u32,
@@ -458,14 +516,65 @@ pub fn encode_message(
     seq_num: u32,
     rpc: &OutgoingRpc,
 ) -> Result<Vec<u8>, GspFault> {
-    let rpc_length = u32::try_from(RpcEnvelope::SIZE + rpc.payload.len()).map_err(|_| {
-        GspFault::MsgLenOutOfRange {
-            declared: u32::MAX,
-            min: u32::try_from(RpcEnvelope::SIZE).unwrap_or(u32::MAX),
-            max: element_size_max,
-        }
+    let mut body = vec![0u8; RpcEnvelope::SIZE + rpc.payload.len()];
+    let rpc_length = u32::try_from(body.len()).map_err(|_| GspFault::MsgLenOutOfRange {
+        declared: u32::MAX,
+        min: u32::try_from(RpcEnvelope::SIZE).unwrap_or(u32::MAX),
+        max: element_size_max,
     })?;
-    let len = MsgLen::new(rpc_length, layout, element_size, element_size_max)?;
+    encode_envelope(&mut body, header_version, rpc, rpc_length);
+    body[RpcEnvelope::SIZE..].copy_from_slice(&rpc.payload);
+    encode_frame(
+        layout,
+        element_size,
+        element_size_max,
+        seq_num,
+        FrameKind::Rpc,
+        &body,
+    )
+}
+
+/// GMCAPI の一続き（`GMCAPI_HEADER` と `data`、[`kf_abi::gmcapi::GmcapiHeader::encode_with`]）を
+/// 要素の列にする。615 からの形だけが運べる。
+///
+/// # Errors
+///
+/// [`encode_message`] と同じ。
+pub fn encode_gmcapi(
+    layout: &ElementLayout,
+    element_size: u32,
+    element_size_max: u32,
+    frame: &[u8],
+) -> Result<Vec<u8>, GspFault> {
+    encode_frame(
+        layout,
+        element_size,
+        element_size_max,
+        0,
+        FrameKind::Gmcapi,
+        frame,
+    )
+}
+
+fn encode_frame(
+    layout: &ElementLayout,
+    element_size: u32,
+    element_size_max: u32,
+    seq_num: u32,
+    kind: FrameKind,
+    body: &[u8],
+) -> Result<Vec<u8>, GspFault> {
+    if kind != FrameKind::Rpc && layout.framing().is_none() {
+        return Err(GspFault::UnexpectedNvdmType {
+            nvdm_type: kind.nvdm_type(),
+        });
+    }
+    let body_len = u32::try_from(body.len()).map_err(|_| GspFault::MsgLenOutOfRange {
+        declared: u32::MAX,
+        min: u32::try_from(RpcEnvelope::SIZE).unwrap_or(u32::MAX),
+        max: element_size_max,
+    })?;
+    let len = MsgLen::new(body_len, layout, element_size, element_size_max)?;
 
     // ★★ GSP-S1. Checked *before* the run is built, and unconditionally — the guest's
     // staging buffer exists on every version, so this is a property of the geometry and
@@ -486,17 +595,9 @@ pub fn encode_message(
     }
 
     // ★ A zero element size builds a zero-byte run and then stamps fixed fields into it.
-    // Found by the `gsp_msgq` fuzz target (2026-08-01): `max_elements(0, _)` is 0 and
-    // `bytes_to_elements(_, 0)` is 0, so `elements() > max` is `0 > 0` — false — and the
-    // GSP-S1 gate above waves it through into `buf[seqnum_off..+4]` on an empty `Vec`.
-    //
-    // ⚠ **Not reachable through a bound geometry**: `rx_link_check` refuses
-    // `msgSize < MSGQ_MSG_SIZE_MIN` (16) with code `-2`, so `MsgqGeometry` never carries
-    // a zero. Refused here anyway for the reason the whole crate refuses by name: the
-    // precondition that saves this line lives in a different function, and `encode_message`
-    // is `pub`. Spelled as the existing out-of-range fault rather than a new one — a zero
-    // element size IS an element count out of range, and inventing a variant for it would
-    // split one condition across two names.
+    // Found by the `gsp_msgq` fuzz target (2026-08-01). Not reachable through a bound
+    // geometry (`rx_link_check` refuses `msgSize < MSGQ_MSG_SIZE_MIN` with `-2`); refused here
+    // anyway because `encode_message` is `pub`.
     let total = (len.elements() as usize)
         .checked_mul(element_size as usize)
         .filter(|t| *t >= layout.hdr_size())
@@ -513,33 +614,53 @@ pub fn encode_message(
         nvdm_word,
     } = layout.transport()
     {
-        buf[header_off..header_off + 4].copy_from_slice(&header_word.to_le_bytes());
-        buf[nvdm_off..nvdm_off + 4].copy_from_slice(&nvdm_word.to_le_bytes());
+        put_u32(&mut buf, header_off, header_word);
+        // `mctpCreateNvdmHeader(nvdmType)`：型の 8 ビットだけが中身で変わる
+        // （`ogkm-615.78.08: mctp_format.h:111-121`）。
+        put_u32(
+            &mut buf,
+            nvdm_off,
+            (nvdm_word & 0x00FF_FFFF) | (kind.nvdm_type() << 24),
+        );
     }
-    let so = layout.seqnum_off();
-    buf[so..so + 4].copy_from_slice(&seq_num.to_le_bytes());
+    if let Some(f) = layout.framing() {
+        // `ogkm-615.78.08: message_queue_cpu.c:501-502, 541-542`。
+        put_u32(&mut buf, f.magic_off, MCTP_MAGIC);
+        put_u32(&mut buf, f.payload_size_off, len.msg_len());
+        put_u32(&mut buf, f.nvdm_payload_size_off, body_len);
+        put_u32(&mut buf, f.nvdm_reserved_off, 0);
+    }
+    if let Some(so) = layout.seqnum_off() {
+        put_u32(&mut buf, so, seq_num);
+    }
     if let Some(eo) = layout.elem_count_off() {
-        buf[eo..eo + 4].copy_from_slice(&len.elements().to_le_bytes());
+        put_u32(&mut buf, eo, len.elements());
     }
 
     let hdr = layout.hdr_size();
-    encode_envelope(&mut buf[hdr..], header_version, rpc, rpc_length);
-    buf[hdr + RpcEnvelope::SIZE..hdr + RpcEnvelope::SIZE + rpc.payload.len()]
-        .copy_from_slice(&rpc.payload);
+    buf[hdr..hdr + body.len()].copy_from_slice(body);
 
     // checkSum is included in its own coverage, so it is zeroed first (it already is)
     // and then set to the fold — after which the whole element folds to 0.
-    let sum = checksum32(&buf, len.msg_len() as usize);
-    let co = layout.checksum_off();
-    buf[co..co + 4].copy_from_slice(&sum.to_le_bytes());
+    if let Some(co) = layout.checksum_off() {
+        let sum = checksum32(&buf, len.msg_len() as usize);
+        put_u32(&mut buf, co, sum);
+    }
     Ok(buf)
+}
+
+/// 受け手が読み終えた要素の頭に書き戻す印：`(位置, "SEEN")`。615 からの形だけ
+/// （`ogkm-615.78.08: message_queue_cpu.c:744-776`）。
+#[must_use]
+pub fn seen_mark(layout: &ElementLayout) -> Option<(usize, u32)> {
+    layout.framing().map(|f| (f.magic_off, MCTP_MAGIC_SEEN))
 }
 
 /// A command decoded out of the guest's command queue.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IncomingRpc {
-    /// The element sequence number it carried.
-    pub seq_num: u32,
+    /// The element sequence number it carried（615 からの形には無い）。
+    pub seq_num: Option<u32>,
     /// The validated envelope.
     pub envelope: RpcEnvelope,
     /// How many elements it occupied.
@@ -586,19 +707,22 @@ pub fn peek_len(
     element_size_max: u32,
 ) -> Result<MsgLen, GspFault> {
     let hdr = layout.hdr_size();
-    let at = hdr + ENVELOPE_LENGTH_WORD * 4;
-    let bytes = first.get(at..at + 4).ok_or(GspFault::Truncated {
-        need: at + 4,
-        have: first.len(),
-    })?;
-    let mut b = [0u8; 4];
-    b.copy_from_slice(bytes);
-    MsgLen::new(
-        u32::from_le_bytes(b),
-        layout,
-        element_size,
-        element_size_max,
-    )
+    // 615 からは長さを `mctpPayloadSize` が持つ。受け手は `[hdrSize, SizeMax]` の外を断る
+    // （`ogkm-615.78.08: message_queue_cpu.c:678-696`）。
+    if let Some(f) = layout.framing() {
+        let declared = read_u32_at(first, f.payload_size_off)?;
+        let floor = u32::try_from(hdr).unwrap_or(u32::MAX);
+        if declared < floor || declared > element_size_max {
+            return Err(GspFault::MsgLenOutOfRange {
+                declared,
+                min: floor,
+                max: element_size_max,
+            });
+        }
+        return MsgLen::new(declared - floor, layout, element_size, element_size_max);
+    }
+    let rpc_length = read_u32_at(first, hdr + ENVELOPE_LENGTH_WORD * 4)?;
+    MsgLen::new(rpc_length, layout, element_size, element_size_max)
 }
 
 /// Read the **declared** element count out of a message's first element, on the versions
@@ -661,15 +785,33 @@ pub fn peek_elem_count(layout: &ElementLayout, first: &[u8]) -> Result<Option<u3
 /// # Errors
 ///
 /// [`GspFault::Truncated`] if the buffer is shorter than the header.
-pub fn peek_seq_num(layout: &ElementLayout, first: &[u8]) -> Result<u32, GspFault> {
-    let at = layout.seqnum_off();
-    let bytes = first.get(at..at + 4).ok_or(GspFault::Truncated {
-        need: at + 4,
-        have: first.len(),
-    })?;
-    let mut b = [0u8; 4];
-    b.copy_from_slice(bytes);
-    Ok(u32::from_le_bytes(b))
+///
+/// `None` は `seqNum` の無い形（615 から）。
+pub fn peek_seq_num(layout: &ElementLayout, first: &[u8]) -> Result<Option<u32>, GspFault> {
+    layout
+        .seqnum_off()
+        .map(|at| read_u32_at(first, at))
+        .transpose()
+}
+
+/// GMCAPI の一続きを要素の列から読んだもの。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncomingGmcapi {
+    /// 見出し。
+    pub header: kf_abi::gmcapi::GmcapiHeader,
+    /// `data`（`header.size` バイト）。
+    pub data: Vec<u8>,
+    /// 占めた要素の数。
+    pub elements: u32,
+}
+
+/// 要素の列の中身。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Frame {
+    /// RM の RPC。
+    Rpc(IncomingRpc),
+    /// GMCAPI。
+    Gmcapi(IncomingGmcapi),
 }
 
 /// Verify and decode a complete element run.
@@ -678,30 +820,34 @@ pub fn peek_seq_num(layout: &ElementLayout, first: &[u8]) -> Result<u32, GspFaul
 /// transport headers, then `seqNum == rxSeqNum` (`ogkm-610: message_queue_cpu.c:710-788`).
 /// ★ At 580 the same two surviving checks run in the same order and the middle one is
 /// simply absent, because 580 has no transport header to validate
-/// (`ogkm-580: :666-719`: checksum at `:666-690`, sequence at `:692-719`). The
-/// [`TransportHdr::None`] arm below is that absence, not a skipped check.
+/// (`ogkm-580: :666-719`). 615 からは checksum も `seqNum` も無く、MCTP の版、vendor、`mctpMagic`
+/// を確かめ、NVDM の型で中身を分ける（`ogkm-615.78.08: message_queue_cpu.c:704-736`）。
 ///
 /// # Errors
 ///
 /// [`GspFault::ChecksumMismatch`], [`GspFault::TransportHeaderInvalid`],
-/// [`GspFault::SeqNumGap`], [`GspFault::Truncated`], [`GspFault::Envelope`].
-pub fn decode_message(
+/// [`GspFault::SeqNumGap`], [`GspFault::Truncated`], [`GspFault::Envelope`],
+/// [`GspFault::UnexpectedNvdmType`], [`GspFault::GmcapiMalformed`].
+pub fn decode_frame(
     layout: &ElementLayout,
     run: &[u8],
     len: MsgLen,
     expect_seq: u32,
     abi: &kf_abi::versions::DriverAbiTable,
-) -> Result<IncomingRpc, GspFault> {
+) -> Result<Frame, GspFault> {
     if run.len() < len.msg_len() as usize {
         return Err(GspFault::Truncated {
             need: len.msg_len() as usize,
             have: run.len(),
         });
     }
-    let folded = checksum32(run, len.msg_len() as usize);
-    if folded != 0 {
-        return Err(GspFault::ChecksumMismatch { folded });
+    if layout.checksum_off().is_some() {
+        let folded = checksum32(run, len.msg_len() as usize);
+        if folded != 0 {
+            return Err(GspFault::ChecksumMismatch { folded });
+        }
     }
+    let mut kind = FrameKind::Rpc;
     if let TransportHdr::Mctp {
         header_off,
         header_word,
@@ -709,31 +855,85 @@ pub fn decode_message(
         nvdm_word,
     } = layout.transport()
     {
-        for (offset, expected) in [(header_off, header_word), (nvdm_off, nvdm_word)] {
-            let mut b = [0u8; 4];
-            b.copy_from_slice(&run[offset..offset + 4]);
-            let found = u32::from_le_bytes(b);
-            if found != expected {
+        let found = read_u32_at(run, header_off)?;
+        if found != header_word {
+            return Err(GspFault::TransportHeaderInvalid {
+                offset: header_off,
+                found,
+                expected: header_word,
+            });
+        }
+        let found = read_u32_at(run, nvdm_off)?;
+        if layout.framing().is_some() {
+            // NVDM の型の 8 ビットは中身の種類（`mctp_format.h:54`）。それ以外の語は送り手の
+            // `mctpCreateNvdmHeader` と同じでなければならない。
+            if found & 0x00FF_FFFF != nvdm_word & 0x00FF_FFFF {
                 return Err(GspFault::TransportHeaderInvalid {
-                    offset,
+                    offset: nvdm_off,
                     found,
-                    expected,
+                    expected: nvdm_word,
                 });
             }
+            kind = match GspTransportWords::nvdm_type_of(found) {
+                NVDM_TYPE_RM_RPC => FrameKind::Rpc,
+                NVDM_TYPE_GMCAPI => FrameKind::Gmcapi,
+                other => return Err(GspFault::UnexpectedNvdmType { nvdm_type: other }),
+            };
+        } else if found != nvdm_word {
+            return Err(GspFault::TransportHeaderInvalid {
+                offset: nvdm_off,
+                found,
+                expected: nvdm_word,
+            });
         }
     }
-    let mut b = [0u8; 4];
-    b.copy_from_slice(&run[layout.seqnum_off()..layout.seqnum_off() + 4]);
-    let seq_num = u32::from_le_bytes(b);
-    if seq_num != expect_seq {
-        return Err(GspFault::SeqNumGap {
-            expected: expect_seq,
-            got: seq_num,
-        });
+    if let Some(f) = layout.framing() {
+        // ⊘ 読み終えた印 `SEEN` は、もう答えた命令。読み直さない。
+        let found = read_u32_at(run, f.magic_off)?;
+        if found != MCTP_MAGIC {
+            return Err(GspFault::TransportHeaderInvalid {
+                offset: f.magic_off,
+                found,
+                expected: MCTP_MAGIC,
+            });
+        }
     }
+    let seq_num = match layout.seqnum_off() {
+        Some(at) => {
+            let seq = read_u32_at(run, at)?;
+            if seq != expect_seq {
+                return Err(GspFault::SeqNumGap {
+                    expected: expect_seq,
+                    got: seq,
+                });
+            }
+            Some(seq)
+        }
+        None => None,
+    };
 
     let hdr = layout.hdr_size();
     let body = &run[hdr..len.msg_len() as usize];
+    if kind == FrameKind::Gmcapi {
+        let header =
+            kf_abi::gmcapi::GmcapiHeader::decode(body).ok_or(GspFault::GmcapiMalformed {
+                declared: 0,
+                have: body.len(),
+            })?;
+        let end = kf_abi::gmcapi::HEADER_BYTES + header.size as usize;
+        let data = body
+            .get(kf_abi::gmcapi::HEADER_BYTES..end)
+            .ok_or(GspFault::GmcapiMalformed {
+                declared: header.size,
+                have: body.len(),
+            })?
+            .to_vec();
+        return Ok(Frame::Gmcapi(IncomingGmcapi {
+            header,
+            data,
+            elements: len.elements(),
+        }));
+    }
     let envelope = abi.decode_rpc_envelope(body)?;
     let payload = body[RpcEnvelope::SIZE..].to_vec();
     // ★★★ The DELIVERED body, which for `GSP_RM_ALLOC` is strictly longer than the
@@ -742,29 +942,41 @@ pub fn decode_message(
     // `elements * element_size_min` is what the guest actually submitted. Taking the
     // smaller means a short read can never be extended into memory the caller owns, and a
     // long `run` can never be read past the guest's own element count.
-    //
-    // ⊘ It is NOT `run.len()` alone. The ring hands over a slice whose length is the
-    // caller's business; reading to the end of it would let the size of somebody else's
-    // buffer decide how many bytes a guest message contains.
     let run_end = run
         .len()
         .min(len.elements() as usize * len.element_size_min() as usize);
-    // `saturating_sub` rather than a bound check: a run shorter than the envelope is
-    // already impossible (`MsgLen::new` floors `rpc_length` at `RpcEnvelope::SIZE` and the
-    // truncation check above ran), and an arithmetic panic on the hot path would be a
-    // worse answer than an empty delivered body.
     let delivered_from = hdr + RpcEnvelope::SIZE;
     let delivered = run
         .get(delivered_from..run_end.max(delivered_from))
         .unwrap_or(&[])
         .to_vec();
-    Ok(IncomingRpc {
+    Ok(Frame::Rpc(IncomingRpc {
         seq_num,
         envelope,
         elements: len.elements(),
         payload,
         delivered,
-    })
+    }))
+}
+
+/// [`decode_frame`] for a run that must be an RPC.
+///
+/// # Errors
+///
+/// [`decode_frame`]'s, and [`GspFault::UnexpectedNvdmType`] for a GMCAPI frame.
+pub fn decode_message(
+    layout: &ElementLayout,
+    run: &[u8],
+    len: MsgLen,
+    expect_seq: u32,
+    abi: &kf_abi::versions::DriverAbiTable,
+) -> Result<IncomingRpc, GspFault> {
+    match decode_frame(layout, run, len, expect_seq, abi)? {
+        Frame::Rpc(r) => Ok(r),
+        Frame::Gmcapi(_) => Err(GspFault::UnexpectedNvdmType {
+            nvdm_type: NVDM_TYPE_GMCAPI,
+        }),
+    }
 }
 
 kf_util::assert_send_sync!(
@@ -772,5 +984,7 @@ kf_util::assert_send_sync!(
     TransportHdr,
     MsgLen,
     OutgoingRpc,
-    IncomingRpc
+    IncomingRpc,
+    IncomingGmcapi,
+    Frame
 );
