@@ -376,6 +376,11 @@ impl CommandPolicy for StickyAnswerGuard {
         self.inner.defers(cmd)
     }
 
+    /// GMCAPI の返事は中の鎖のもの。包みが落とすと `GSP_INIT` が断られる。
+    fn respond_gmcapi(&mut self, cmd: &kf_gsp::IncomingGmcapi) -> Option<kf_gsp::GmcapiReply> {
+        self.inner.respond_gmcapi(cmd)
+    }
+
     fn respond(&mut self, cmd: &RpcCommand) -> Option<Reply> {
         let mut reply = self.inner.respond(cmd)?;
         // ⊘ A declined command is still declined: the FSM's named refusal is what it gets,

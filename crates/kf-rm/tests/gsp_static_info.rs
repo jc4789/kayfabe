@@ -649,3 +649,87 @@ fn served_chain_publishes_host_graphics_caps_only_in_layouts_that_have_the_field
         }
     }
 }
+
+/// 615 からの `GSP_INIT` の返事：fn 65 と同じ事実を、読み手 `_kgspStaticInfoKeyHandler`
+/// （`ogkm-615.78.08: kernel_gsp.c:7729-7862`）の検査に合う型と順で並べる。
+#[test]
+fn the_615_gsp_init_reply_carries_the_fn65_facts_as_nvkv_keys() {
+    use kf_abi::gmcapi::{CMD_GSP_INIT, GmcapiHeader, NV_OK, sc};
+    use kf_abi::nvkv::{NvkvValue, decode, words_of};
+    let v = kf_abi::DriverVersion::parse("615.78.08").expect("a version");
+    let board = ga106::board();
+    let mut caps = [0u32; kf_abi::gspstaticinfo::ENGINE_CAPS_WORDS];
+    caps[0] = 1 << 1; // NV2080_ENGINE_TYPE_GR0
+    let mut p = StaticInfoPolicy::new(board.clone(), *table_for(v).expect("615 table"))
+        .with_engine_caps(caps)
+        .with_name(GpuName::declared("Test GPU"), GpuName::declared("TG"));
+    let cmd = kf_gsp::IncomingGmcapi {
+        header: GmcapiHeader {
+            command: CMD_GSP_INIT,
+            size: 0,
+            sequence: 3,
+            status_or_max: 48 * 1024,
+        },
+        data: Vec::new(),
+        elements: 1,
+    };
+    let r = p.respond_gmcapi(&cmd).expect("GSP_INIT is answered");
+    assert_eq!(r.status, NV_OK);
+    let entries = decode(&words_of(&r.data)).expect("NVKV");
+    let find = |idx: u16, key: u16| {
+        entries
+            .iter()
+            .find(|e| e.idx == idx && e.key == key)
+            .map(|e| e.value.clone())
+            .unwrap_or_else(|| panic!("key {key:#x} idx {idx}"))
+    };
+    let pos = |idx: u16, key: u16| {
+        entries
+            .iter()
+            .position(|e| e.idx == idx && e.key == key)
+            .expect("present")
+    };
+    let n = board.fb_regions.len();
+    assert_eq!(find(0, sc::FB_REGION_COUNT), NvkvValue::U32(n as u32));
+    for (i, reg) in board.fb_regions.iter().enumerate() {
+        let i = i as u16;
+        assert!(pos(0, sc::FB_REGION_COUNT) < pos(i, sc::FB_REGION_BASE));
+        assert_eq!(find(i, sc::FB_REGION_BASE), NvkvValue::U64(reg.base));
+        assert_eq!(find(i, sc::FB_REGION_LIMIT), NvkvValue::U64(reg.limit));
+        assert_eq!(
+            find(i, sc::FB_REGION_RESERVED),
+            NvkvValue::U64(reg.reserved)
+        );
+        assert_eq!(
+            find(i, sc::FB_REGION_PERFORMANCE),
+            NvkvValue::U32(reg.performance)
+        );
+        assert!(matches!(find(i, sc::FB_REGION_FLAGS), NvkvValue::U32(_)));
+    }
+    assert_eq!(find(0, sc::FB_LENGTH), NvkvValue::U64(board.fb_length));
+    assert_eq!(
+        find(0, sc::BAR1_PDE_BASE),
+        NvkvValue::U64(board.bar1_pde_base)
+    );
+    assert_eq!(
+        find(0, sc::BAR2_PDE_BASE),
+        NvkvValue::U64(board.bar2_pde_base)
+    );
+    assert_eq!(
+        find(0, sc::GPU_NAME_STRING),
+        NvkvValue::Bytes(b"Test GPU\0".to_vec())
+    );
+    assert_eq!(
+        find(0, sc::GPU_SHORT_NAME_STRING),
+        NvkvValue::Bytes(b"TG\0".to_vec())
+    );
+    assert_eq!(
+        find(0, sc::GPU_GID_SHA1),
+        NvkvValue::Bytes(p.gid().as_bytes().to_vec())
+    );
+    let NvkvValue::U64s(masks) = find(1, sc::ENGINE_MASK) else {
+        panic!("ENGINE_MASK is ARRAY64");
+    };
+    assert_eq!(masks[0], 1, "GR0 は GMC の GR（型 1）の 0 番");
+    assert!(masks[1..].iter().all(|m| *m == 0));
+}

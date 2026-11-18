@@ -519,6 +519,11 @@ impl<P: CommandPolicy> CommandPolicy for ControlCensus<P> {
         self.inner.defers(cmd)
     }
 
+    /// GMCAPI の返事は中の鎖のもの。包みが落とすと `GSP_INIT` が断られる。
+    fn respond_gmcapi(&mut self, cmd: &kf_gsp::IncomingGmcapi) -> Option<kf_gsp::GmcapiReply> {
+        self.inner.respond_gmcapi(cmd)
+    }
+
     fn respond(&mut self, cmd: &RpcCommand) -> Option<Reply> {
         let req = if cmd.function == RpcFunction::RmControl {
             self.driver.decode_rpc_control(&cmd.payload).ok()

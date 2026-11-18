@@ -43,7 +43,10 @@ use kf_abi::gspstaticinfo::{
     FbRegion, GSP_STATIC_CONFIG_INFO_SIZE, GpuGid, GpuName, GspStaticInfo, encode_gsp_static_info,
 };
 use kf_abi::versions::DriverAbiTable;
-use kf_gsp::{CommandPolicy, Reply, RpcCommand, RpcFunction, StashedSystemInfo, SystemInfoCell};
+use kf_gsp::{
+    CommandPolicy, GmcapiReply, IncomingGmcapi, Reply, RpcCommand, RpcFunction, StashedSystemInfo,
+    SystemInfoCell,
+};
 
 use crate::BoardFacts;
 use std::sync::Arc;
@@ -471,6 +474,58 @@ impl StaticInfoPolicy {
         )
     }
 
+    /// 615 からの GMCAPI `GSP_INIT` の返事の `data`：fn 65 の本体と同じ事実を NVKV の鍵（`NVGMC_SC_*`）
+    /// で並べる（`ogkm-615.78.08: src/nvidia/interface/gmcapi/gmcapi_gsp_config.h:30-148`）。
+    ///
+    /// 型と数は読み手 `_kgspStaticInfoKeyHandler` の検査に合わせる（`kernel_gsp.c:7729-7862`）：
+    /// 名前は `STRING8`、UUID は `ARRAY8`、region の数・速さ・旗は `IMM32`（`U32`）、region の
+    /// 端と予約、`fb_length`、BAR の page directory は `SEQ64`（`U64`）、engine は `ARRAY64`。
+    /// region の鍵は数の後に置く：読み手は索引を、先に読んだ数で断る。
+    ///
+    /// ⊘ 送らない鍵：`VGX_VERSION`（無ければゲストは自分の版のまま、`rpc_common.c:100-104`）、
+    /// 内部の client・device・subdevice の handle（fn 65 でも 0 を送っている）、`FB_REGION_TAG`
+    /// （fn 65 の本体でも 0）。
+    ///
+    /// # Errors
+    /// 写せない engine の印、または表に収まらない region の数を、文で返す。
+    pub fn static_config_kv(&self, regions: &[FbRegion]) -> Result<Vec<u8>, String> {
+        use kf_abi::gmcapi::sc;
+        let mut w = kf_abi::nvkv::NvkvWriter::new();
+        if let Some(n) = self.name {
+            w.string8(0, sc::GPU_NAME_STRING, n.as_str().as_bytes());
+        }
+        if let Some(n) = self.short_name {
+            w.string8(0, sc::GPU_SHORT_NAME_STRING, n.as_str().as_bytes());
+        }
+        w.array8(0, sc::GPU_GID_SHA1, self.gid.as_bytes());
+        let count = u32::try_from(regions.len())
+            .map_err(|_| format!("region の数 {} は大きすぎる", regions.len()))?;
+        w.imm32(0, sc::FB_REGION_COUNT, count);
+        for (i, r) in regions.iter().enumerate() {
+            let i = u16::try_from(i)
+                .ok()
+                .filter(|i| *i <= kf_abi::nvkv::INDEX_MAX)
+                .ok_or_else(|| format!("region の索引 {i} は NVKV の索引に収まらない"))?;
+            w.seq64(i, sc::FB_REGION_BASE, &[r.base, r.limit, r.reserved]);
+            w.imm32(i, sc::FB_REGION_PERFORMANCE, r.performance);
+            let flags = u32::from(r.support_compressed) * sc::FB_REGION_FLAGS_COMPRESSION
+                | u32::from(r.support_iso) * sc::FB_REGION_FLAGS_ISO
+                | u32::from(r.protected) * sc::FB_REGION_FLAGS_PROTECTED;
+            w.imm32(i, sc::FB_REGION_FLAGS, flags);
+        }
+        w.seq64(0, sc::FB_LENGTH, &[self.board.fb_length]);
+        w.seq64(
+            0,
+            sc::BAR1_PDE_BASE,
+            &[self.board.bar1_pde_base, self.board.bar2_pde_base],
+        );
+        let (start, masks) =
+            kf_abi::gmcapi::engine_masks(&self.engine_caps, self.driver.driver_version())
+                .map_err(|t| format!("NV2080 の engine の型 {t:#x} は GMC の engine に写らない"))?;
+        w.array64(start, sc::ENGINE_MASK, &masks);
+        Ok(w.to_bytes())
+    }
+
     /// `sizeof(GspStaticConfigInfo)` at the guest's version (measured), or the bench size where
     /// the version was never measured (then `body_measured` refuses anyway).
     fn guest_struct_size(&self) -> usize {
@@ -483,6 +538,26 @@ impl StaticInfoPolicy {
 }
 
 impl CommandPolicy for StaticInfoPolicy {
+    /// 615 から fn 65 の代わりになる `GSP_INIT` の返事（[`StaticInfoPolicy::static_config_kv`]）。
+    /// region の表は fn 65 と同じく [`StaticInfoPolicy::fb_regions_now`] が選ぶ。ゲストの
+    /// `consoleMemSize` は、同じ `GSP_INIT` の system info から FSM が先に残している。
+    fn respond_gmcapi(&mut self, cmd: &IncomingGmcapi) -> Option<GmcapiReply> {
+        if cmd.header.id() != kf_abi::gmcapi::CMD_GSP_INIT {
+            return None;
+        }
+        let regions = match self.fb_regions_now() {
+            Ok(r) => r,
+            Err(e) => return self.refuse_gmcapi(&format!("the firmware console: {e}")),
+        };
+        match self.static_config_kv(&regions) {
+            Ok(data) => Some(GmcapiReply {
+                status: NV_OK,
+                data,
+            }),
+            Err(e) => self.refuse_gmcapi(&e),
+        }
+    }
+
     fn respond(&mut self, cmd: &RpcCommand) -> Option<Reply> {
         if cmd.function != RpcFunction::GetGspStaticInfo {
             return None;
@@ -562,6 +637,19 @@ impl CommandPolicy for StaticInfoPolicy {
                 })
             }
         }
+    }
+}
+
+impl StaticInfoPolicy {
+    fn refuse_gmcapi(&self, why: &str) -> Option<GmcapiReply> {
+        eprintln!(
+            "kf-rm: GMCAPI GSP_INIT refused: {why} (guest driver {})",
+            self.driver.driver_version()
+        );
+        Some(GmcapiReply {
+            status: NV_ERR_NOT_SUPPORTED,
+            data: Vec::new(),
+        })
     }
 }
 

@@ -446,6 +446,11 @@ impl kf_gsp::CommandPolicy for ReselectAtFn1 {
     fn defers(&mut self, cmd: &kf_gsp::RpcCommand) -> Option<kf_gsp::Deferred> {
         self.inner.defers(cmd)
     }
+
+    /// GMCAPI の返事は中の鎖のもの。包みが落とすと `GSP_INIT` が断られる。
+    fn respond_gmcapi(&mut self, cmd: &kf_gsp::IncomingGmcapi) -> Option<kf_gsp::GmcapiReply> {
+        self.inner.respond_gmcapi(cmd)
+    }
 }
 
 /// The chain [`served_policy`] wraps — exposed so a test can drive the links **without** the

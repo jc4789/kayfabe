@@ -130,11 +130,8 @@ mod tests {
         let mut header_sizes = std::collections::BTreeSet::new();
         let mut checked = 0;
         for version in kf_abi::generated::matrix::MEASURED {
-            let driver = match kf_abi::versions::table_for(*version) {
-                Ok(driver) => *driver,
-                Err(kf_abi::wire::AbiError::NoEncoding { .. }) => continue,
-                Err(error) => panic!("unexpected table refusal {version:?}: {error:?}"),
-            };
+            let driver = *kf_abi::versions::table_for(*version)
+                .unwrap_or_else(|error| panic!("unexpected table refusal {version:?}: {error:?}"));
             let wire = driver.rm_control_wire();
             header_sizes.insert(wire.params_off);
             let (mut policy, mut cmd) = fixture_for(driver);
@@ -156,7 +153,11 @@ mod tests {
             checked += 1;
         }
         assert_eq!(header_sizes, [24, 40].into_iter().collect());
-        assert_eq!(checked, 29, "the encrypted 615 queue remains unsupported");
+        assert_eq!(
+            checked,
+            kf_abi::generated::matrix::MEASURED.len(),
+            "測った版は全部、表を持つ"
+        );
     }
 
     #[test]

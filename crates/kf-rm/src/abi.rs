@@ -22,9 +22,7 @@
 use kf_abi::DriverVersion;
 use kf_abi::generated::matrix;
 use kf_abi::generated::rpc as rpcids;
-use kf_gsp::{
-    ElementLayout, FunctionCodes, GspAbi, GspFault, InitArgsLayout, MsgqAbi, RpcAbi, TransportHdr,
-};
+use kf_gsp::{FunctionCodes, GspAbi, GspFault};
 
 /// The RPC function ids, **from the generated table** rather than transcribed.
 ///
@@ -60,75 +58,17 @@ pub const FUNCTIONS: FunctionCodes = FunctionCodes {
         .everywhere_u32(),
 };
 
-/// `MSGQ_VERSION` — byte-identical and on the same line at both vendored tags, only the
-/// path moves (`ogkm-610: src/nvidia/inc/libraries/msgq/msgq_priv.h:37-38`,
-/// `ogkm-580: src/common/shared/msgq/inc/msgq/msgq_priv.h:37-38`).
-const MSGQ_VERSION: u32 = 0;
-/// `MSGQ_MSG_SIZE_MIN` (same citation).
-const MSGQ_MSG_SIZE_MIN: u32 = 16;
-/// `MSGQ_FLAGS_SWAP_RX` (`ogkm-610:`/`ogkm-580: msgq.h:30-39`).
-const MSGQ_FLAGS_SWAP_RX: u32 = 1;
-/// `RM_PAGE_SIZE` — the **driver's** page size, never the host's
-/// (`ogkm-610:`/`ogkm-580: src/nvidia/inc/kernel/gpu/mem_mgr/rm_page_size.h:38`).
-const RM_PAGE_SIZE: u32 = 4096;
-/// The RPC envelope's `header_version`.
-const RPC_HEADER_VERSION: u32 = 0x0300_0000;
-
 /// Assemble the whole Axis-A bundle for a guest driver version.
 ///
 /// # Errors
 ///
 /// [`kf_abi::wire::AbiError::NoTableForVersion`] below the supported floor, or
-/// whatever [`ElementLayout::new`] refuses for a table row that does not describe a real
+/// whatever [`GspAbi::assemble`] refuses for a table row that does not describe a real
 /// element. Both arrive as a [`GspFault`], which already has a `From` for each — the GSP
 /// crate's own fault type is the vocabulary the only consumer speaks.
 /// ★ There is no nearest-neighbour fallback: answering a driver with another version's
 /// element layout is a wire disagreement that surfaces as a checksum failure inside the
 /// guest, with nothing on this side saying why.
 pub fn gsp_abi_for(version: DriverVersion) -> Result<GspAbi, GspFault> {
-    let table = kf_abi::versions::table_for(version)?;
-    let wire = table.gsp_element_wire();
-    let transport = match wire.transport() {
-        None => TransportHdr::None,
-        Some(t) => TransportHdr::Mctp {
-            header_off: t.header_off,
-            header_word: t.header_word,
-            nvdm_off: t.nvdm_off,
-            nvdm_word: t.nvdm_word,
-        },
-    };
-    let element = ElementLayout::new(
-        wire.hdr_size(),
-        wire.checksum_off(),
-        wire.seqnum_off(),
-        wire.elem_count_off(),
-        transport,
-    )?;
-    let init = table.gsp_init_args_wire();
-    Ok(GspAbi {
-        msgq: MsgqAbi {
-            version: MSGQ_VERSION,
-            msg_size_min: MSGQ_MSG_SIZE_MIN,
-            swap_rx_flag: MSGQ_FLAGS_SWAP_RX,
-            region_page_size: RM_PAGE_SIZE,
-        },
-        element,
-        rpc: RpcAbi {
-            header_version: RPC_HEADER_VERSION,
-            codes: FUNCTIONS,
-        },
-        element_size_max: table.gsp_element_size_max(),
-        init_args: InitArgsLayout {
-            // `NvLength` is `size_t`, so there are 4 pad bytes after the `u32` at +8 — the
-            // C's `+0/+8/+16/+24` are right, and right because they were hard-coded rather
-            // than derived (`C: src/qemu/nvkvm_gpu_emul.c:3411-3425`).
-            shared_mem_pa_off: 0,
-            pte_count_off: 8,
-            cmd_queue_off_off: 16,
-            stat_queue_off_off: 24,
-            min_size: init.min_size(),
-            element_hdr_size_off: init.element_hdr_size_off(),
-        },
-        driver: *table,
-    })
+    GspAbi::assemble(kf_abi::versions::table_for(version)?, FUNCTIONS)
 }

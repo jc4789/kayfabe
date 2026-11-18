@@ -7243,18 +7243,6 @@ fn timer_allocation_keeps_transport_guards_and_does_not_admit_unknown_classes() 
     // The source audit covers each compiled tag. It grants a graph object, never
     // an engine object; hardware families cannot change this resource class.
     for version in kf_abi::generated::matrix::MEASURED {
-        // Compiler coverage is broader than supported: 615 uses an encrypted queue layout
-        // this branch deliberately refuses. Do not weaken that guard for the test.
-        if (version.major, version.minor, version.patch) == (615, 71, 9) {
-            assert!(matches!(
-                kf_abi::versions::table_for(*version),
-                Err(AbiError::NoEncoding {
-                    what: "GSP_MSG_QUEUE_ELEMENT",
-                    ..
-                })
-            ));
-            continue;
-        }
         let table = kf_abi::versions::table_for(*version).unwrap();
         assert_eq!(
             table.alloc_params(ClassId(4)),
