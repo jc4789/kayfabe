@@ -1626,9 +1626,14 @@ fn transcode_reviewed_paths(want: WantedTable) -> Option<&'static [&'static str]
         // Per-GPC arrays (tpcMask/zcullMask/tpcCount/numPesPerGpc/mmuPerGpc/tpcToPesMap) sized by
         // NV2080_CTRL_GR_MAX_GPC (12 through 575.x, 16 from 580.65.06); same meaning per GPC.
         // Not truncatable: a GPC the guest's struct cannot describe is a refusal.
+        // 615 で `tpcToPesMap` が 10 → 15 に増え（`[matrix]` 10688 → 10848 バイト）、後ろの欄が動く。
+        // 増える側なので、bench の 10 個は名前で写り、残りは 0 になる。
         WantedTable::GrFloorsweepingMasks => Some(&[]),
         // globalSmId[] entries keyed by global SM id; 575 added ugpuId, 580 physicalCpcId and
         // virtualTpcId — carried by name, absent fields dropped/zeroed.
+        // 615 で `globalSmId[]` に `virtualDpcId` が入る（`[matrix]` 18 → 20 バイト）。bench の答えに
+        // この欄は無いので 0 のまま渡る。615 の CPU-RM はこれを依頼主の
+        // `GR_GET_GLOBAL_SM_ORDER` へ写すだけで（`kernel_graphics.c:3275`）、分岐に使わない。
         WantedTable::GrGlobalSmOrder => Some(&[]),
         // engineInfo[].infoList[] is index-keyed (NV2080_CTRL_GR_INFO_INDEX_*, append-only):
         // a guest built with a shorter list cannot ask for the newer indices.
@@ -1672,6 +1677,14 @@ fn transcode_reviewed_paths(want: WantedTable) -> Option<&'static [&'static str]
         // the BAR1 size comes from the PCI BAR), so the carry leaves it 0. `[failure point
         // ee35ca4a]` both guests' RmInitAdapter stopped here (`_gpuInitChipInfo`, 0x23:0x56).
         WantedTable::ChipInfo => Some(&[]),
+        // `[matrix]` 3212 バイト（〜610.57.04）、3340（615.x）、3468（620.70.06）。変わるのは
+        // `entries[].engineData` の数だけで、16 → 17 → 18。索引は `ENGINE_INFO_TYPE` で、615 は
+        // `CHRAM_PRI_BASE`（14）の後ろに `IS_PREEMPTABLE`（15）を足した
+        // （`ogkm-615.78.08: inc/kernel/gpu/fifo/engine_info.h:96-105`）。前の索引の意味は変わらない
+        // （同じ所の注記 "THINK BEFORE CHANGING ENUM ORDER"）。他の欄は名前で同じ意味のまま位置だけ動く。
+        // 足された索引は 0 のまま渡す：615 の CPU-RM の読み手は、host が駆る engine かを分ける
+        // `_isEngineInfoTypeValidForOnlyHostDriven`（`kernel_fifo_gm107.c:650`）だけで、値を読む所は無い。
+        WantedTable::DeviceInfo => Some(&[]),
         _ => None,
     }
 }
