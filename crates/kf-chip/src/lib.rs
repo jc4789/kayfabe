@@ -23,6 +23,7 @@ pub mod die;
 pub mod display;
 pub mod falcon_gsp;
 pub mod fsp_gsp;
+mod gsp_queue_regs;
 pub mod host_classes;
 pub mod hwref;
 pub mod ptekind;

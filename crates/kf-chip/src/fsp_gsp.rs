@@ -80,13 +80,9 @@ fn engine_answer(written: u64) -> u64 {
         }
 }
 
-/// `NV_PGSP_QUEUE_HEAD(0)`, stride 8 — `0x00110c00+(i)*8` in a **Blackwell** header
-/// (`ogkm-580: blackwell/gb20b/dev_gsp.h:33`). GB202 writes it on every RPC send because
-/// `kgspSetCmdQueueHead` binds `_TU102` for every chip that is not a VF or a Tegra part
-/// (`ogkm-580: src/nvidia/generated/g_kernel_gsp_nvoc.c:675-677`).
-const QUEUE_HEAD0: u64 = 0x0011_0C00;
-/// `NV_PGSP_QUEUE_HEAD__SIZE_1` (`ogkm-580: blackwell/gb20b/dev_gsp.h:34`).
-const QUEUE_HEAD_COUNT: u64 = 8;
+// 列の位置の四つの register（`QUEUE_HEAD(i)` ほか）は全部の世代で同じ番地で、
+// [`crate::gsp_queue_regs`] が持つ。GB202 も `kgspSetCmdQueueHead` に `_TU102` を結ぶ
+// （`ogkm-580: src/nvidia/generated/g_kernel_gsp_nvoc.c:675-677`）。
 
 /// GSP RISC-V `CPUCTL`. **Both halves are cited on this generation**, which is the one
 /// place this module is better evidenced than [`crate::gh100`]:
@@ -629,10 +625,10 @@ impl FspGspModel {
             GspReg::GspRiscvBcrCtrl => GSP_RISCV_BCR_CTRL,
             GspReg::Wpr2AddrLo => self.row.wpr2.0,
             GspReg::Wpr2AddrHi => self.row.wpr2.1,
-            GspReg::GspQueueHead(i) if u64::from(i) < QUEUE_HEAD_COUNT => {
-                QUEUE_HEAD0 + u64::from(i) * 8
-            }
-            GspReg::GspQueueHead(_) => return None,
+            GspReg::GspQueueHead(_)
+            | GspReg::GspQueueTail(_)
+            | GspReg::GspMsgqHead(_)
+            | GspReg::GspMsgqTail(_) => return crate::gsp_queue_regs::at(reg)?.map(|o| (0, o)),
             GspReg::GspFalconEngine => PGSP + FALCON_ENGINE,
             // ── the absences, each sourced in the module docs ──
             GspReg::GfwBootProgress
@@ -666,11 +662,8 @@ impl GspModel for FspGspModel {
             o if o == self.row.wpr2.1 || self.row.wpr2_alt.is_some_and(|a| a.1 == o) => {
                 GspReg::Wpr2AddrHi
             }
-            #[allow(clippy::cast_possible_truncation)]
-            q if (QUEUE_HEAD0..QUEUE_HEAD0 + QUEUE_HEAD_COUNT * 8).contains(&q)
-                && (q - QUEUE_HEAD0).is_multiple_of(8) =>
-            {
-                GspReg::GspQueueHead(((q - QUEUE_HEAD0) / 8) as u8)
+            q if crate::gsp_queue_regs::decode(q).is_some() => {
+                return crate::gsp_queue_regs::decode(q);
             }
             _ => match (off & !0xFFFF, off & 0xFFFF) {
                 (PGSP, FALCON_IRQSCLR) => GspReg::GspFalconIrqsclr,
@@ -785,8 +778,10 @@ impl GspModel for FspGspModel {
                     0
                 }
             }
-            // Write-only from our side.
-            GspReg::GspQueueHead(_) => 0,
+            GspReg::GspQueueHead(_)
+            | GspReg::GspQueueTail(_)
+            | GspReg::GspMsgqHead(_)
+            | GspReg::GspMsgqTail(_) => return crate::gsp_queue_regs::encode(reg, obs),
             // ★ 2026-10-14: the GSP core is out of reset until the guest writes `RESET_ASSERT`
             // (`answer_on_store` answers each write with the status that follows it).
             GspReg::GspFalconEngine => obs
@@ -869,8 +864,14 @@ mod hwref_check {
                 (FALCON_HWCFG2, "NV_PFALCON_FALCON_HWCFG2"),
                 (FALCON_CPUCTL, "NV_PFALCON_FALCON_CPUCTL"),
                 (FALCON_DMATRFCMD, "NV_PFALCON_FALCON_DMATRFCMD"),
-                (QUEUE_HEAD0, "NV_PGSP_QUEUE_HEAD(0)"),
-                (QUEUE_HEAD_COUNT, "NV_PGSP_QUEUE_HEAD__SIZE_1"),
+                (
+                    crate::gsp_queue_regs::QUEUE_HEAD0,
+                    "NV_PGSP_QUEUE_HEAD(0)",
+                ),
+                (
+                    crate::gsp_queue_regs::QUEUE_COUNT,
+                    "NV_PGSP_QUEUE_HEAD__SIZE_1",
+                ),
                 (WPR2_ADDR_LO_580, "NV_PFB_PRI_MMU_WPR2_ADDR_LO"),
                 (WPR2_ADDR_HI_580, "NV_PFB_PRI_MMU_WPR2_ADDR_HI"),
                 (PFSP_EMEMC, "NV_PFSP_EMEMC(0)"),

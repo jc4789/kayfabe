@@ -217,6 +217,21 @@ pub enum GspReg {
     /// — same path, same line, `(0x110c00+(i)*8)` with `__SIZE_1 = 8` at both tags), and the C
     /// artifact hard-codes queue 0 (`C: src/qemu/mode2_regs_ga10x.h:69`).
     GspQueueHead(u8),
+    /// `NV_PGSP_QUEUE_TAIL(i)`（`0x110c04+(i)*8`）：GSP が命令の列 `i` をどこまで読んだか。615 からの
+    /// `msgq` 2.0 では、CPU-RM がこの値を読んで空きを出す（`ogkm-615.78.08:
+    /// src/common/inc/swref/published/turing/tu102/dev_gsp.h:41-43`、`src/nvidia/src/libraries/msgq/msgq.c:293`）。
+    /// それより前の版では位置は共有の記憶にあり、この register は読まれない。
+    GspQueueTail(u8),
+    /// `NV_PGSP_MSGQ_HEAD(i)`（`0x110c80+(i)*8`）：GSP が状態の列 `i` にどこまで書いたか。CPU-RM は
+    /// これを読んで届いた数を出す（`dev_gsp.h:44-46`、`msgq.c:408`）。
+    GspMsgqHead(u8),
+    /// `NV_PGSP_MSGQ_TAIL(i)`（`0x110c84+(i)*8`）：CPU-RM が状態の列 `i` をどこまで読んだか。CPU-RM が
+    /// 書く（`dev_gsp.h:47-49`、`msgq.c:272, 479`）。
+    ///
+    /// ★ 四つの番地は全部の世代で同じ：615 の HAL は TU102 から GR102 まで
+    /// `gpuGetGspMsgQueueRegisters_TU102` を結ぶ（`src/nvidia/generated/g_gpu_nvoc.c:2777-2780`、
+    /// 実装は `src/nvidia/src/kernel/gpu/arch/turing/kern_gpu_tu102.c:596-605`）。
+    GspMsgqTail(u8),
     /// ★★★ 2026-10-14 (die sweep, GB206, Windows 580.88; `docs/design/V3_DIE_SWEEP_20261014.md` §3.1) —
     /// `NV_PGSP_FALCON_ENGINE` (`0x1103c0`) on the FSP generations: `RESET` (bit 0) and the read-only
     /// `RESET_STATUS` (10:8, `ASSERTED` = 0, `DEASSERTED` = 2), which `kgspResetHw_GH100` waits on after
@@ -356,6 +371,23 @@ pub struct GspObservation {
     /// model derives the offset from the FB size alone — which is right only while RM's WPR-end
     /// margin is zero (`kgspGetWprEndMargin`: non-zero on every boot after a failed one).
     pub frts_offset: Option<u64>,
+    /// 列の位置が register にある版（`msgq` 2.0、615 から）での四つの値。`None` は位置が共有の記憶に
+    /// ある版で、四つの register は 0 を読む。
+    pub queue_pointers: Option<QueuePointers>,
+}
+
+/// 列 0 の位置の四つの register の値（[`GspReg::GspQueueHead`] ほか）。全部、増え続ける数で、区画は
+/// `値 % msgCount`（`ogkm-615.78.08: src/nvidia/inc/libraries/msgq/msgq_priv.h:55-63`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct QueuePointers {
+    /// `QUEUE_HEAD(0)`：CPU-RM が書いた、命令の列への書き込みの数。
+    pub cmd_head: u32,
+    /// `QUEUE_TAIL(0)`：GSP が読み終えた命令の数。
+    pub cmd_tail: u32,
+    /// `MSGQ_HEAD(0)`：GSP が状態の列に書いた数。
+    pub msg_head: u32,
+    /// `MSGQ_TAIL(0)`：CPU-RM が書いた、状態の列から読み終えた数。
+    pub msg_tail: u32,
 }
 
 /// The geometry of the LibOS memory-region init-args array the guest publishes.

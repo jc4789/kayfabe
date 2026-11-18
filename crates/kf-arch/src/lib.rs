@@ -47,7 +47,7 @@ pub mod ids;
 pub use gsp::{
     AfterSuspend, ArchBootState, BootContext, BootPhase, BootSequence, BootStageDesc, BootStep,
     BootStepKind, BootSteps, FalconDma, GspModel, GspObservation, GspReg, LibosRegionLayout,
-    NoBootSequence, RegWrite,
+    NoBootSequence, QueuePointers, RegWrite,
 };
 use ids::{ClassId, ControlCmd, EngineKind, GpuVa, Pdb, RunlistId, VChid};
 

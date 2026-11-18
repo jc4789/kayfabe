@@ -1571,6 +1571,9 @@ impl Device {
         if (0x0011_0c00..0x0011_0c40).contains(&off) {
             return "GSP_QUEUE_HEAD/TAIL(n)";
         }
+        if (0x0011_0c80..0x0011_0cc0).contains(&off) {
+            return "GSP_MSGQ_HEAD/TAIL(n)";
+        }
         if off == kf_trap::memmap::VF_USERMODE_PAGE + self.plane.doorbell.offset() {
             return "USERMODE_DOORBELL";
         }
@@ -2540,10 +2543,16 @@ impl Device {
                 }
             }
         };
-        for reg in GspReg::FIXED
-            .into_iter()
-            .chain((0..8u8).map(GspReg::GspQueueHead))
-        {
+        // 列の位置の四つの register も、FSM が動かしたものを載せる（615 からの `msgq` 2.0 では
+        // `QUEUE_TAIL(0)` と `MSGQ_HEAD(0)` を CPU-RM が読む）。
+        for reg in GspReg::FIXED.into_iter().chain((0..8u8).flat_map(|i| {
+            [
+                GspReg::GspQueueHead(i),
+                GspReg::GspQueueTail(i),
+                GspReg::GspMsgqHead(i),
+                GspReg::GspMsgqTail(i),
+            ]
+        })) {
             if !EDGES.contains(&reg) {
                 store(reg);
             }

@@ -92,13 +92,8 @@ const FALCON_DMEMD0: u64 = 0x1c4;
 const DMEMC_ADDR_MASK: u64 = 0xFFFC;
 const DMEMC_AINCW: u64 = 1 << 24;
 
-/// `NV_PGSP_QUEUE_HEAD(0)`; stride 8, `__SIZE_1 = 8`
-/// (`ogkm-580: dev_gsp.h:38-39`). The C hard-codes queue 0
-/// (`C: src/qemu/mode2_regs_ga10x.h:69`); this model decodes all eight, because the
-/// register is an array and a guest that rings queue 1 must not be answered as queue 0.
-const QUEUE_HEAD0: u64 = 0x0011_0c00;
-/// `NV_PGSP_QUEUE_HEAD__SIZE_1`.
-const QUEUE_HEAD_COUNT: u64 = 8;
+// 列の位置の四つの register（`QUEUE_HEAD(i)` ほか）は全部の世代で同じ番地で、
+// [`crate::gsp_queue_regs`] が持つ。
 
 /// GSP RISC-V `CPUCTL`: RISCV base 0x111000 + 0x388
 /// (`C: src/qemu/mode2_regs_ga10x.h`, `NV_PGSP_RISCV_CPUCTL`).
@@ -418,10 +413,10 @@ impl FalconGspModel {
             GspReg::Sec2FalconDmatrfcmd => PSEC + FALCON_DMATRFCMD,
             GspReg::Wpr2AddrLo => WPR2_ADDR_LO,
             GspReg::Wpr2AddrHi => WPR2_ADDR_HI,
-            GspReg::GspQueueHead(i) if u64::from(i) < QUEUE_HEAD_COUNT => {
-                QUEUE_HEAD0 + u64::from(i) * 8
-            }
-            GspReg::GspQueueHead(_) => return None,
+            GspReg::GspQueueHead(_)
+            | GspReg::GspQueueTail(_)
+            | GspReg::GspMsgqHead(_)
+            | GspReg::GspMsgqTail(_) => return crate::gsp_queue_regs::at(reg)?.map(|o| (0, o)),
             // ★ 2026-10-14: the `RESET_STATUS` handshake exists on the FSP generations only
             // (`kf_arch::gsp::GspReg::GspFalconEngine`); this regime's reset has no status field to wait on.
             GspReg::GspFalconEngine => return None,
@@ -451,10 +446,8 @@ impl GspModel for FalconGspModel {
                 _ => {}
             }
         }
-        if (QUEUE_HEAD0..QUEUE_HEAD0 + QUEUE_HEAD_COUNT * 8).contains(&off)
-            && (off - QUEUE_HEAD0).is_multiple_of(8)
-        {
-            return Some(GspReg::GspQueueHead(((off - QUEUE_HEAD0) / 8) as u8));
+        if let Some(reg) = crate::gsp_queue_regs::decode(off) {
+            return Some(reg);
         }
         Some(match off {
             GFW_BOOT_PROGRESS => GspReg::GfwBootProgress,
@@ -567,7 +560,10 @@ impl GspModel for FalconGspModel {
             // The Booter's argument register is write-only from our side: the guest
             // latches its own value and never reads ours back as state.
             GspReg::Sec2FalconMailbox0 => 0,
-            GspReg::GspQueueHead(_) => 0,
+            GspReg::GspQueueHead(_)
+            | GspReg::GspQueueTail(_)
+            | GspReg::GspMsgqHead(_)
+            | GspReg::GspMsgqTail(_) => return crate::gsp_queue_regs::encode(reg, obs),
             // not decoded on this regime (`reg_at` is `None`), so never asked
             GspReg::GspFalconEngine => return None,
         })
@@ -700,8 +696,14 @@ mod hwref_check {
                 (FALCON_HWCFG2, "NV_PFALCON_FALCON_HWCFG2"),
                 (FALCON_CPUCTL, "NV_PFALCON_FALCON_CPUCTL"),
                 (FALCON_DMATRFCMD, "NV_PFALCON_FALCON_DMATRFCMD"),
-                (QUEUE_HEAD0, "NV_PGSP_QUEUE_HEAD(0)"),
-                (QUEUE_HEAD_COUNT, "NV_PGSP_QUEUE_HEAD__SIZE_1"),
+                (
+                    crate::gsp_queue_regs::QUEUE_HEAD0,
+                    "NV_PGSP_QUEUE_HEAD(0)",
+                ),
+                (
+                    crate::gsp_queue_regs::QUEUE_COUNT,
+                    "NV_PGSP_QUEUE_HEAD__SIZE_1",
+                ),
                 (
                     GFW_BOOT_PLM,
                     "NV_PGC6_AON_SECURE_SCRATCH_GROUP_05_PRIV_LEVEL_MASK",
