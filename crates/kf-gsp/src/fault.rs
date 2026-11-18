@@ -344,6 +344,9 @@ pub enum GspFault {
         /// What the selected layout says.
         expected: u64,
     },
+    /// 事象の本体を、ゲストの版で測った形に書けない（版を測っていない、struct が無い、値を持つ欄が
+    /// 無い）。
+    EventLayout(kf_abi::matrix::LayoutError),
     /// 初期化の引数の `flags` に `MESSAGE_QUEUE_INIT_FLAG_ENCRYPTION` が立っている。要素は暗号化の形
     /// （`withEncryption`）になり、この GSP はその形を話さない（`ogkm-615.78.08: gsp_init_args.h:35`、
     /// `message_queue_cpu.c:513-535`）。

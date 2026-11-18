@@ -591,6 +591,7 @@ impl GspFaultTag<'_> {
             GspFault::UnexpectedNvdmType { .. } => FaultTag("GspFault::UnexpectedNvdmType"),
             GspFault::GmcapiMalformed { .. } => FaultTag("GspFault::GmcapiMalformed"),
             GspFault::InitArgFieldWidth { .. } => FaultTag("GspFault::InitArgFieldWidth"),
+            GspFault::EventLayout(_) => FaultTag("GspFault::EventLayout"),
         }
     }
 }

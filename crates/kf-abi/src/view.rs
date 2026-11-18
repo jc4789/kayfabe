@@ -359,11 +359,10 @@ pub struct DeviceAllocFacts {
 /// `NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS` — the one fact a TSG declares that
 /// the core models.
 ///
-/// Decoded from the **whole** 20-byte struct, because unlike the client root its
-/// tail has a second oracle: the field list is byte-identical in both vendored
-/// trees (`ogkm-580: src/common/sdk/nvidia/inc/nvos.h:2903-2911` and
-/// `ogkm-610: src/common/sdk/nvidia/inc/nvos.h:2899-2906`), so there is
-/// no version fork to be tolerant about.
+/// 読むのは頭の 20 バイト（580・610 では struct の全部：`ogkm-580: nvos.h:2903-2911`、
+/// `ogkm-610: nvos.h:2899-2906`）。615 は後ろに `reserved`（+20）と `internalFlags`（+24）を足して
+/// 28 バイトになる（`[matrix]`）。`internalFlags` は CPU-RM が選んだ TSG の番号を GSP へ渡す欄で
+/// （`ogkm-615.78.08: kernel_channel_group_api.c:437-455`）、kf3 は TSG の番号を答えに出さないので読まない。
 ///
 /// ★ `engineType` is deliberately **not** carried. It is a declared fact, but
 /// `kayfabe_core::rmgraph::AllocFacts` has nowhere to put it and nothing above

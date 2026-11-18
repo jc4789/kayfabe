@@ -1,7 +1,7 @@
 //! Axis A: the **robust-channel** event a GSP sends when it has serviced a fault.
 //!
 //! `docs/design/simulated_gpu_fault.md`. This module owns exactly one thing — the bytes
-//! of `rpc_rc_triggered_v17_02` — and it owns them because it is the quarantine
+//! of `rpc_rc_triggered_v17_02` (ゲストの版ごとに測った形：[`RcTriggered::encode`]) — and it owns them because it is the quarantine
 //! (decision #2): the layout is an NVIDIA `#[repr(C)]`, so no crate above may state a
 //! field offset for it.
 //!
@@ -33,10 +33,10 @@
 
 use kf_arch::ids::EngineKind;
 
-use crate::generated::rpc::{
-    NV2080_ENGINE_TYPE_COPY0, NV2080_ENGINE_TYPE_GRAPHICS, RpcRcTriggeredV1702,
-};
-use crate::wire::AbiError;
+use crate::DriverVersion;
+use crate::generated::matrix::RPC_RC_TRIGGERED_V;
+use crate::generated::rpc::{NV2080_ENGINE_TYPE_COPY0, NV2080_ENGINE_TYPE_GRAPHICS};
+use crate::matrix::{LayoutError, Resolved};
 
 /// `RC_NOTIFIER_SCOPE_CHANNEL` — notify the faulting channel only.
 ///
@@ -160,124 +160,127 @@ pub struct RcTriggered {
     pub mmu_fault_type: u32,
 }
 
-impl RcTriggered {
-    /// The encoded length: `sizeof(rpc_rc_triggered_v17_02)` with an empty journal.
-    pub const SIZE: usize = RpcRcTriggeredV1702::SIZE;
+/// `RC_CHANNEL_INFO_TYPE_CHANNEL_INFO`：`rcChannelInfoType` のこの値で、受け手は `chid` から
+/// channel を引く（`ogkm-615.78.08: kernel_gsp.c:746-752`）。列挙の最初の項で 0
+/// （`inc/kernel/gpu/rc/rc_channel_info.h:29-33`）。もう一方の `_INSTBLK` は instance block の
+/// 番地で引く形で、kf3 は番地を持たないので使わない。
+pub const RC_CHANNEL_INFO_TYPE_CHANNEL_INFO: u32 = 0;
 
-    /// Encode into a little-endian image of at least [`Self::SIZE`] bytes.
+impl RcTriggered {
+    /// ゲストの版 `version` で測った `rpc_rc_triggered_v` の形（`[matrix]` の
+    /// `RPC_RC_TRIGGERED_V`）に、欄の名前で書く。journal は空なので、長さは `sizeof` そのもの。
     ///
-    /// ★ Every offset below is `RpcRcTriggeredV1702::LAYOUT`'s, taken by name rather
-    /// than typed: `field_offset` fails to compile out a wrong name and would fail at
-    /// run time on a renamed field, where a literal would silently write into the
-    /// neighbour. The generated struct is the single description; this is a reader of it.
+    /// 形は版ごとに違う：48 バイト（565.57.01〜610.57.04）、64（615.x、`rcChannelInfoType` と
+    /// instance block の三つの欄が入り、`rcJournalBufferSize` が +44 から +60 へ動く）、68（620）。
+    /// 一つの形を全部の版に送ると、受け手は自分の版の位置で `rcJournalBufferSize` を読み、
+    /// 送った本体の外の値で journal の写しを回す（`kernel_gsp.c:785`）。
+    ///
+    /// 書く値が 0 でない欄がその版に無ければ、名前を付けて断る（`gfid`、`mmuFault*` は古い版に
+    /// 無い）。値が 0 の欄は、無ければ書かない。
     ///
     /// # Errors
-    ///
-    /// [`AbiError::Truncated`] if `bytes` is shorter than [`Self::SIZE`].
-    pub fn encode_into(&self, bytes: &mut [u8]) -> Result<(), AbiError> {
-        let n = RpcRcTriggeredV1702::C_NAME;
-        let sz = Self::SIZE;
-        if bytes.len() < sz {
-            return Err(AbiError::Truncated {
-                c_name: n,
-                need: sz,
-                got: bytes.len(),
-            });
+    /// 測っていない版、struct の無い版、値を持つ欄の無い版は [`LayoutError`]。
+    pub fn encode(&self, version: DriverVersion) -> Result<Vec<u8>, LayoutError> {
+        let lay = Resolved::of(&RPC_RC_TRIGGERED_V, version)?;
+        let mut out = vec![0u8; lay.size()];
+        let fields: [(&'static str, u32); 9] = [
+            ("nv2080EngineType", self.engine.code()),
+            ("chid", self.chid),
+            ("gfid", GFID_PF),
+            ("exceptType", self.except_type),
+            ("scope", self.scope),
+            ("mmuFaultAddrLo", self.mmu_fault_addr as u32),
+            ("mmuFaultAddrHi", (self.mmu_fault_addr >> 32) as u32),
+            ("mmuFaultType", self.mmu_fault_type),
+            ("rcChannelInfoType", RC_CHANNEL_INFO_TYPE_CHANNEL_INFO),
+        ];
+        for (path, value) in fields {
+            let at = if value == 0 {
+                match lay.maybe(path) {
+                    Some(f) => f,
+                    None => continue,
+                }
+            } else {
+                lay.need(path)?
+            };
+            let r = at
+                .range()
+                .filter(|r| r.len() == 4 && r.end <= out.len())
+                .ok_or(LayoutError::Missing(crate::matrix::MissingField {
+                    strukt: lay.strukt,
+                    path,
+                    version,
+                }))?;
+            out[r].copy_from_slice(&value.to_le_bytes());
         }
-        // Zero first: `exceptLevel`, `gfid`, `partitionAttributionId`,
-        // `bCallbackNeeded`, `rcJournalBufferSize` and the two padding holes are all
-        // meant to be zero, and writing them explicitly-as-zero beats leaving whatever
-        // the caller's buffer held. `GFID_PF` IS zero and is named for the reader.
-        bytes[..sz].fill(0);
-        put(bytes, n, sz, off("nv2080EngineType"), &self.engine.code())?;
-        put(bytes, n, sz, off("chid"), &self.chid)?;
-        put(bytes, n, sz, off("gfid"), &GFID_PF)?;
-        put(bytes, n, sz, off("exceptType"), &self.except_type)?;
-        put(bytes, n, sz, off("scope"), &self.scope)?;
-        put(
-            bytes,
-            n,
-            sz,
-            off("mmuFaultAddrLo"),
-            &(self.mmu_fault_addr as u32),
-        )?;
-        put(
-            bytes,
-            n,
-            sz,
-            off("mmuFaultAddrHi"),
-            &((self.mmu_fault_addr >> 32) as u32),
-        )?;
-        put(bytes, n, sz, off("mmuFaultType"), &self.mmu_fault_type)
+        Ok(out)
     }
-
-    /// The encoded image, as an owned buffer — the form the RPC transport wants.
-    #[must_use]
-    pub fn encode(&self) -> Vec<u8> {
-        let mut buf = vec![0u8; Self::SIZE];
-        // Infallible: the buffer is exactly `SIZE`, which is the only failure `encode_into`
-        // has. `expect` rather than a discard so a future field that can fail is loud.
-        self.encode_into(&mut buf).expect("buffer is exactly SIZE");
-        buf
-    }
-}
-
-/// The generated layout's offset for a field, **by its C name**.
-///
-/// Panics if the name is not a field of the struct — which is a bug in this file and
-/// cannot be reached by any guest input, so it is a `panic` and not an `AbiError`.
-fn off(c_name: &str) -> usize {
-    RpcRcTriggeredV1702::LAYOUT
-        .fields
-        .iter()
-        .find(|f| f.c_name == c_name)
-        .map(|f| f.offset)
-        .expect("a field of rpc_rc_triggered_v17_02")
-}
-
-fn put(
-    bytes: &mut [u8],
-    c_name: &'static str,
-    need: usize,
-    off: usize,
-    src: &u32,
-) -> Result<(), AbiError> {
-    let got = bytes.len();
-    bytes
-        .get_mut(off..off + 4)
-        .ok_or(AbiError::Truncated { c_name, need, got })?
-        .copy_from_slice(&src.to_le_bytes());
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The encoder writes each field where the GENERATED layout says, and nowhere else.
-    #[test]
-    fn fields_land_at_the_generated_offsets() {
-        let ev = RcTriggered {
+    fn v(s: &str) -> DriverVersion {
+        DriverVersion::parse(s).expect("a version")
+    }
+
+    fn ev() -> RcTriggered {
+        RcTriggered {
             engine: EngineRoute::for_engine(EngineKind::GrCompute).expect("GR routes"),
             chid: 0x1234_5678,
             except_type: 31,
             scope: RC_NOTIFIER_SCOPE_CHANNEL,
             mmu_fault_addr: 0xdead_beef_cafe_0000,
             mmu_fault_type: 2,
+        }
+    }
+
+    /// 欄は版ごとに測った位置へ入り、それ以外の所は 0 のまま。
+    #[test]
+    fn fields_land_where_the_guest_version_measures_them() {
+        for (ver, size, journal_size_at) in
+            [("610.57.04", 48, 44), ("615.78.08", 64, 60), ("580.159.04", 48, 44)]
+        {
+            let b = ev().encode(v(ver)).expect("measured");
+            assert_eq!(b.len(), size, "{ver}: sizeof(rpc_rc_triggered_v)");
+            let lay = Resolved::of(&RPC_RC_TRIGGERED_V, v(ver)).expect("layout");
+            let rd = |p: &str| {
+                let o = lay.maybe(p).expect(p).off();
+                u32::from_le_bytes(b[o..o + 4].try_into().expect("4 bytes"))
+            };
+            assert_eq!(rd("nv2080EngineType"), NV2080_ENGINE_TYPE_GRAPHICS);
+            assert_eq!(rd("chid"), 0x1234_5678);
+            assert_eq!(rd("exceptType"), 31);
+            assert_eq!(rd("mmuFaultAddrLo"), 0xcafe_0000);
+            assert_eq!(rd("mmuFaultAddrHi"), 0xdead_beef);
+            assert_eq!(rd("mmuFaultType"), 2);
+            assert_eq!(
+                lay.maybe("rcJournalBufferSize").expect("size").off(),
+                journal_size_at,
+                "{ver}"
+            );
+            assert_eq!(rd("rcJournalBufferSize"), 0, "{ver}: 空の journal");
+        }
+        let b = ev().encode(v("615.78.08")).expect("615");
+        assert_eq!(&b[44..48], &[0; 4], "615 の rcChannelInfoType は CHANNEL_INFO");
+    }
+
+    /// 値を持つ欄がその版に無ければ断る（545 には mmuFault の欄が無い）。値が 0 なら書かない。
+    #[test]
+    fn a_stated_value_without_a_field_is_refused_by_name() {
+        let old = v("545.23.08");
+        assert!(matches!(
+            ev().encode(old),
+            Err(LayoutError::Missing(m)) if m.path == "mmuFaultAddrLo"
+        ));
+        let quiet = RcTriggered {
+            mmu_fault_addr: 0,
+            mmu_fault_type: 0,
+            ..ev()
         };
-        let b = ev.encode();
-        assert_eq!(b.len(), 48, "sizeof(rpc_rc_triggered_v17_02)");
-        let rd = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().expect("4 bytes"));
-        assert_eq!(rd(off("nv2080EngineType")), 1);
-        assert_eq!(rd(off("chid")), 0x1234_5678);
-        assert_eq!(rd(off("gfid")), 0);
-        assert_eq!(rd(off("exceptLevel")), 0);
-        assert_eq!(rd(off("exceptType")), 31);
-        assert_eq!(rd(off("scope")), 0);
-        assert_eq!(rd(off("mmuFaultAddrLo")), 0xcafe_0000);
-        assert_eq!(rd(off("mmuFaultAddrHi")), 0xdead_beef);
-        assert_eq!(rd(off("mmuFaultType")), 2);
-        assert_eq!(rd(off("rcJournalBufferSize")), 0, "an EMPTY journal");
+        let b = quiet.encode(old).expect("545 without a fault address");
+        assert_eq!(b.len(), 20);
     }
 
     /// ★ The engine map is partial, and the partiality is asserted rather than assumed.
@@ -297,28 +300,5 @@ mod tests {
                 "{k:?} has no instance behind it; a guessed engine is a dropped message"
             );
         }
-    }
-
-    /// A short buffer refuses by name instead of writing a partial event.
-    #[test]
-    fn a_short_buffer_is_a_named_refusal() {
-        let ev = RcTriggered {
-            engine: EngineRoute::for_engine(EngineKind::GrCompute).expect("GR routes"),
-            chid: 1,
-            except_type: 31,
-            scope: RC_NOTIFIER_SCOPE_CHANNEL,
-            mmu_fault_addr: 0x1000,
-            mmu_fault_type: 0,
-        };
-        let mut short = [0u8; 47];
-        assert_eq!(
-            ev.encode_into(&mut short),
-            Err(AbiError::Truncated {
-                c_name: RpcRcTriggeredV1702::C_NAME,
-                need: 48,
-                got: 47,
-            })
-        );
-        assert_eq!(short, [0u8; 47], "nothing was written");
     }
 }

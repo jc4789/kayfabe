@@ -3198,18 +3198,23 @@ impl GspFsm {
         self.held.len()
     }
 
-    /// ★ P5c: post one `RC_TRIGGERED` event (`NV_VGPU_MSG_EVENT_RC_TRIGGERED`) whose body is
-    /// `payload` (`rpc_rc_triggered_v17_02`, encoded by `kf_abi::rc::RcTriggered`). Unsolicited, so
+    /// ★ P5c: post one `RC_TRIGGERED` event (`NV_VGPU_MSG_EVENT_RC_TRIGGERED`). Unsolicited, so
     /// `sequence` is 0, as for every event ([`GspFsm::deliver_events`]). The caller raises the GSP
     /// interrupt after publishing the registers.
     ///
+    /// 本体は、この列の版（[`GspAbi::driver`]）で測った `rpc_rc_triggered_v` の形に書く
+    /// （[`kf_abi::rc::RcTriggered::encode`]）。
+    ///
     /// # Errors
-    /// As [`GspFsm::post_event`].
+    /// 形に書けなければ [`GspFault::EventLayout`]。他は [`GspFsm::post_event`] と同じ。
     pub fn post_rc_triggered(
         &mut self,
         ram: &mut dyn GuestRam,
-        payload: Vec<u8>,
+        ev: &kf_abi::rc::RcTriggered,
     ) -> Result<(), GspFault> {
+        let payload = ev
+            .encode(self.abi.driver.driver_version())
+            .map_err(GspFault::EventLayout)?;
         let rpc = OutgoingRpc {
             function: self.abi.rpc.codes.rc_triggered,
             sequence: 0,

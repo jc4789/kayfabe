@@ -225,7 +225,7 @@ impl ValueRuns {
 /// A consumed field that a measured layout does not have — the unit of the per-version gap
 /// report (`V3_DRIVER_MATRIX.md` §6): every one of these is a feature the guest or host at that
 /// version expects differently from the one the encoder was written against.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MissingField {
     /// The C type.
     pub strukt: &'static str,
@@ -250,7 +250,7 @@ impl fmt::Display for MissingField {
 impl std::error::Error for MissingField {}
 
 /// Either refusal a layout resolution can produce.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LayoutError {
     /// The version was never measured.
     Unmeasured(Unmeasured),

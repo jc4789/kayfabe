@@ -3450,7 +3450,7 @@ impl Device {
                 mmu_fault_addr: 0,
                 mmu_fault_type: 0,
             };
-            let result = match e.post_if_live(|| g.fsm.post_rc_triggered(&mut ram, ev.encode())) {
+            let result = match e.post_if_live(|| g.fsm.post_rc_triggered(&mut ram, &ev)) {
                 crate::chanrc::Post::Retired => continue,
                 crate::chanrc::Post::Busy => {
                     back.push(e);
