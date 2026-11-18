@@ -262,4 +262,20 @@ pub static WINDOWS_TWINS: &[WindowsTwin] = &[
         win_cl: 38483486,
         win_branch: "r596_84-2",
     },
+    WindowsTwin {
+        linux_tag: "615.78.08",
+        linux_cl: 39079891,
+        linux_branch: "rel/gpu_drv/r615/r617_07-228",
+        win_name: "617.52",
+        win_cl: 39077980,
+        win_branch: "r617_07-31",
+    },
+    WindowsTwin {
+        linux_tag: "620.70.06",
+        linux_cl: 39260241,
+        linux_branch: "rel/gpu_drv/r620/r621_02-172",
+        win_name: "621.14",
+        win_cl: 39227854,
+        win_branch: "r621_02-4",
+    },
 ];

@@ -52,17 +52,19 @@
 #include "hw/pci/pci_device.h"
 #include "hw/pci/msi.h"
 #include "hw/pci/msix.h"
-#include "hw/qdev-properties.h"
+#include "hw/core/qdev-properties.h"
 #include "qapi/error.h"
 #include "qemu/error-report.h"
 #include "qemu/module.h"
 #include "qemu/units.h"
 #include "qemu/host-utils.h"
 #include "system/ram_addr.h"
+#include "system/ramblock.h"
 #include "qom/object.h"
 #include "system/memory.h"
 #include "system/address-spaces.h"
 #include "system/kvm.h"
+#include "system/accel-irq.h"
 #include "hw/core/cpu.h"   /* current_cpu, CPUState::kvm_fd (the DBCPL diagnostic) */
 #include "qemu/atomic.h"
 #include <sys/ioctl.h>
@@ -70,7 +72,7 @@
 #include "qemu/uuid.h"
 #include "qemu/event_notifier.h"
 #include "qemu/main-loop.h"
-#include "block/aio.h"
+#include "qemu/aio.h"
 #include "qemu/thread.h"
 #include "ui/console.h"
 #include "ui/input.h"
@@ -367,7 +369,7 @@ static const MemoryRegionOps *kf3_piece_ops_for(struct Kf3State *s)
     return s->diag ? &kf3_piece_ops_trace : &kf3_piece_ops;
 }
 
-/* A ROM device over pages we did not allocate: memory_region_init_rom_device_nomigrate, with the
+/* A ROM device over pages we did not allocate: memory_region_init_rom_device, with the
  * RAM block taken from the host usermode window instead of qemu_ram_alloc. The window outlives
  * the region (the Rust device lives for the process). */
 static void kf3_host_rom_free(MemoryRegion *mr)
@@ -462,7 +464,7 @@ static bool kf3_bar0_build(Kf3State *s, uint64_t size, Error **errp)
             continue;
         } else {
             /* Shadow (1): reads from RAM with no exit, writes trap. */
-            if (!memory_region_init_rom_device_nomigrate(&p->mr, OBJECT(s), kf3_piece_ops_for(s), p,
+            if (!memory_region_init_rom_device(&p->mr, OBJECT(s), kf3_piece_ops_for(s), p,
                                                          name, r->len, errp)) {
                 return false;
             }
@@ -878,13 +880,13 @@ static int kf3_vector_use(PCIDevice *pci, unsigned v, MSIMessage msg)
         return 0;
     }
     {
-        KVMRouteChange c = kvm_irqchip_begin_route_changes(kvm_state);
+        AccelRouteChange c = accel_irqchip_begin_route_changes();
         virq = kvm_irqchip_add_msi_route(&c, v, pci);
         if (virq < 0) {
             s->irq_route_fail++;
             return virq;
         }
-        kvm_irqchip_commit_route_changes(&c);
+        accel_irqchip_commit_route_changes(&c);
     }
     /* A raise that arrived while the vector was masked is still counted in the eventfd; KVM
      * injects it on assignment (irqfd polls the eventfd when it is registered). */
@@ -988,7 +990,7 @@ static pixman_format_code_t kf3_pixman_format(uint32_t f)
  * the HOST pointer whenever the console's input is relative, ui/gtk.c:447-467) and calls these
  * four verbs; each is QEMU's call and reports whether it was applied (a part not applied is
  * retried). Ownership per QEMU 10.2.4: cursor_alloc and cursor_builtin_hidden return a cursor with
- * one reference (ui/cursor.c:93-108), or NULL; dpy_cursor_define takes its own
+ * one reference (ui/cursor.c:93-108), or NULL; qemu_console_set_cursor takes its own
  * (ui/console.c:961-980), so ours is dropped right after. The pixels are kayfabe's own copy of the
  * image (never guest memory), exactly width x height words, copied into what this function
  * allocated. Main thread, BQL held; nothing here waits. */
@@ -1009,7 +1011,7 @@ static int32_t kf3_cur_define(void *opaque, uint32_t width, uint32_t height, uin
     memcpy(qc->data, pixels, (size_t)width * height * sizeof(uint32_t));
     qc->hot_x = (int)hot_x;
     qc->hot_y = (int)hot_y;
-    dpy_cursor_define(s->con, qc);
+    qemu_console_set_cursor(s->con, qc);
     cursor_unref(qc);
     return 1;
 }
@@ -1022,7 +1024,7 @@ static int32_t kf3_cur_hide(void *opaque)
     if (!qc) {
         return 0;
     }
-    dpy_cursor_define(s->con, qc);
+    qemu_console_set_cursor(s->con, qc);
     cursor_unref(qc);
     return 1;
 }
@@ -1034,7 +1036,7 @@ static int32_t kf3_cur_move(void *opaque, int32_t x, int32_t y)
     if (!s->con) {
         return 0;
     }
-    dpy_mouse_set(s->con, x, y, true);
+    qemu_console_set_mouse(s->con, x, y, true);
     return 1;
 }
 
@@ -1066,15 +1068,15 @@ static void kf3_console_frame(Kf3State *s)
     }
     if (f.data != s->shown.data || f.width != s->shown.width || f.height != s->shown.height ||
         f.stride != s->shown.stride || f.format != s->shown.format) {
-        dpy_gfx_replace_surface(s->con, qemu_create_displaysurface_from((int)f.width, (int)f.height,
+        qemu_console_set_surface(s->con, qemu_create_displaysurface_from((int)f.width, (int)f.height,
                                                                          fmt, (int)f.stride, f.data));
     }
     s->shown = f;
-    dpy_gfx_update_full(s->con);
+    qemu_console_update_full(s->con);
 }
 
 /* ★ ABI 16 (sec. 8.16): a refresh request was answered (or its backstop expired) — show the newest
- * frame, then end every screendump waiting on this console (graphic_hw_update_done wakes the
+ * frame, then end every screendump waiting on this console (qemu_console_hw_update_done wakes the
  * coroutines queued in qemu_console_co_wait_update; with nobody waiting it does nothing). */
 static void kf3_refresh_done(Kf3State *s)
 {
@@ -1090,7 +1092,7 @@ static void kf3_refresh_done(Kf3State *s)
          * the cursor. Apply that frame's cursor policy before waking captures. */
         kf3_console_cursor(s);
     }
-    graphic_hw_update_done(s->con);
+    qemu_console_hw_update_done(s->con);
 }
 
 static void kf3_refresh_ready(void *opaque)
@@ -1110,15 +1112,13 @@ static void kf3_refresh_backstop(void *opaque)
 
 #define KF3_REFRESH_BACKSTOP_MS 1000
 
-static void kf3_gfx_update(void *opaque)
+/* true: the update is done now; false: kf3_refresh_done ends the wait (qemu_console_hw_update) */
+static bool kf3_gfx_update(void *opaque)
 {
     Kf3State *s = opaque;
 
     if (!s->h) {
-        if (s->con) {
-            graphic_hw_update_done(s->con);
-        }
-        return;
+        return true;
     }
     kf3_console_frame(s);
     /* §8.13 (the review of 2026-10-04): AFTER the frame — the console's cursor follows the frame it
@@ -1134,13 +1134,13 @@ static void kf3_gfx_update(void *opaque)
             timer_mod(s->refresh_timer,
                       qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + KF3_REFRESH_BACKSTOP_MS);
         }
-    } else if (s->con) {
-        graphic_hw_update_done(s->con);
+        return false;
     }
+    return true;
 }
 
 /* ★ ABI 12 (display step 3c, docs/design/V3_DISPLAY.md §8.6): a resize hint from the UI (the
- * broker's SURFACE through dpy_set_ui_info, or a GTK/VNC frontend on the same console) after QEMU's
+ * broker's SURFACE through qemu_console_set_ui_info, or a GTK/VNC frontend on the same console) after QEMU's
  * 1 s coalescing. Rust authors the new monitor's EDID on its worker and the register drainer posts
  * the hotplug; nothing here waits. */
 static void kf3_ui_info(void *opaque, uint32_t head, QemuUIInfo *info)
@@ -1154,19 +1154,17 @@ static void kf3_ui_info(void *opaque, uint32_t head, QemuUIInfo *info)
 
 /* ⊘ 2026-10-03 (the review of v3-broker): the ui_info hook is installed ONLY with display-broker
  * set. Installed unconditionally, it changed the console path without a broker: GTK's
- * gd_configure -> gd_set_ui_size -> dpy_set_ui_info re-authored the guest's monitor to the widget's
+ * gd_configure -> gd_set_ui_size -> qemu_console_set_ui_info re-authored the guest's monitor to the widget's
  * size (its startup size included), and a VNC SetDesktopSize re-moded the guest. Without a broker
- * the console is exactly the M2 one (no ui_info: dpy_ui_info_supported() is false). */
-/* ★ ABI 16: gfx_update_async — QEMU then waits for graphic_hw_update_done (kf3_refresh_done) before
- * a screendump reads the surface (ui/console.c graphic_hw_update, ui/ui-qmp-cmds.c qmp_screendump). */
+ * the console is exactly the M2 one (no ui_info: qemu_console_ui_info_supported() is false). */
+/* ★ ABI 16: gfx_update answers false — QEMU then waits for qemu_console_hw_update_done (kf3_refresh_done) before
+ * a screendump reads the surface (ui/console.c qemu_console_hw_update, ui/ui-qmp-cmds.c qmp_screendump). */
 static const GraphicHwOps kf3_gfx_ops = {
     .gfx_update = kf3_gfx_update,
-    .gfx_update_async = true,
 };
 
 static const GraphicHwOps kf3_gfx_ops_broker = {
     .gfx_update = kf3_gfx_update,
-    .gfx_update_async = true,
     .ui_info = kf3_ui_info,
 };
 
@@ -1251,7 +1249,7 @@ static int32_t kf3_in_key(void *opaque, uint32_t evdev, uint32_t down)
         qemu_input_map_linux_to_qcode[evdev] == Q_KEY_CODE_UNMAPPED) {
         return 0;
     }
-    qemu_input_event_send_key_qcode(s->con, qemu_input_linux_to_qcode(evdev), down != 0);
+    qemu_input_event_send_key_linux(s->con, evdev, down != 0);
     return 1;
 }
 
@@ -1382,16 +1380,16 @@ static void kf3_in_resize_hint(void *opaque, uint32_t width, uint32_t height, ui
     Kf3State *s = opaque;
     QemuUIInfo info;
 
-    if (!s->con || width == 0 || height == 0 || !dpy_ui_info_supported(s->con)) {
+    if (!s->con || width == 0 || height == 0 || !qemu_console_ui_info_supported(s->con)) {
         return;
     }
-    info = *dpy_get_ui_info(s->con);
+    info = *qemu_console_get_ui_info(s->con);
     info.width = width;
     info.height = height;
     if (refresh_mhz > 0) {
         info.refresh_rate = refresh_mhz;
     }
-    dpy_set_ui_info(s->con, &info, true);
+    qemu_console_set_ui_info(s->con, &info, true);
 }
 
 static const Kf3InputOps kf3_input_ops = {
@@ -1793,7 +1791,7 @@ static void kf3_dev_realize(PCIDevice *pci, Error **errp)
 
     if (s->display) {
         /* the ui_info hook (3c resize) only with a broker: without one, GTK/VNC stay as in M2 */
-        s->con = graphic_console_init(DEVICE(pci), 0,
+        s->con = qemu_graphic_console_create(DEVICE(pci), 0,
                                       s->display_broker ? &kf3_gfx_ops_broker : &kf3_gfx_ops, s);
         info_report("kf3: display console registered (head 0 of %s)",
                     DEVICE(pci)->id ? DEVICE(pci)->id : "kf3-gpu");
@@ -1875,11 +1873,11 @@ static void kf3_dev_exit(PCIDevice *pci)
             s->refresh_timer = NULL;
         }
         if (s->con) {
-            graphic_hw_update_done(s->con);
+            qemu_console_hw_update_done(s->con);
         }
         if (s->con) {
             /* the console stops reading the display's frames before the device goes */
-            graphic_console_close(s->con);
+            qemu_graphic_console_close(s->con);
             s->con = NULL;
         }
         kf3_unrealize(s->h);
