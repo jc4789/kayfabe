@@ -384,7 +384,7 @@ address of that memory fit in 40 bits.
 **Stock fallback (correct without it).** The USERD relay, built and measured (`V3_USERD_RELAY.md`;
 runs 68-72: the compositor's channel runs on an unprivileged twin, 98 doorbells relayed in run 71, the
 engine consumed every entry): a kayfabe-owned 4 KiB video-memory USERD, two 4-byte cursors relayed by
-a worker, `GP_PUT` bounded to `[0, gpFifoEntries)`, `GP_GET` written back (with `KF3_RELAY_GET_REFRESH`).
+a worker, `GP_PUT` bounded to `[0, gpFifoEntries)`, `GP_GET` written back (`kf_chan::userd_relay::refresh`).
 It maps nothing into a GPU VA. The other no-patch option is an admin setting, a host IOMMU identity
 domain for the GPU's group (`KF3_USERD_RELAY_OFF=1` then adopts the guest slot); it was ruled out on
 the dev host because it touches the owner's live desktop GPU. Linux guests never meet this (their

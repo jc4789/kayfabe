@@ -1822,16 +1822,7 @@ fn translated_ce_relay() -> bool {
     *ON.get_or_init(|| std::env::var_os("KF3_TRANSLATED_CE_RELAY").is_some_and(|v| v == "1"))
 }
 
-// ★ 2026-10-08 (`V3_USERD_RELAY.md` §2.2's follow-up; H-getget after run76): a relayed twin's
-// engine-written GP_GET is also written into the guest's slot on every host non-stall wake (before the
-// guest's interrupt) and on the worker's park tick — not only at a doorbell. Host-derived only; never
-// rings, never reads GP_PUT. Default off (one variable per run).
-fn relay_get_refresh() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("KF3_RELAY_GET_REFRESH").is_some_and(|v| v == "1"))
-}
-
-// ⚠ CONTROL (2026-10-08, owner decision): `KF3_USERD_RELAY_OFF=1` births Windows user-work twins over
+// ⚠ CONTROL (2026-10-08, owner decision): `KF3_USERD_RELAY_OFF=1` births passthrough twins over
 // the guest's own sysmem USERD (adoption, no relay). Default off.
 fn userd_relay_off() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -6144,16 +6135,14 @@ impl ChanPlane {
         out
     }
 
-    /// ★ 2026-10-08 (`KF3_RELAY_GET_REFRESH=1`, default off; [`kf_chan::userd_relay::refresh`]): on a
+    /// ★ [`kf_chan::userd_relay::refresh`]（いつも行う。実物の engine は USERD の `GP_GET` を書き続けるので、
+    /// guest の slot も doorbell の間に動く）: on a
     /// worker, write every relayed twin's engine-written `GP_GET` into its guest slot when it moved —
     /// called on an engine's host non-stall wake (before the guest's interrupt is raised) and on the
     /// worker's park tick. A relay whose lock a doorbell step holds is skipped (that step writes it
-    /// back). Returns `(relays seen, stores made)`; nothing at all with the switch off.
+    /// back). Returns `(relays seen, stores made)`.
     pub fn relay_refresh_all(&self, why: &str) -> (u32, u32) {
         self.user_ring_refresh();
-        if !relay_get_refresh() {
-            return (0, 0);
-        }
         let rs: Vec<_> = match self.relays.lock() {
             Ok(m) if !m.is_empty() => m.iter().map(|(k, v)| (*k, v.clone())).collect(),
             _ => return (0, 0),
@@ -6794,8 +6783,14 @@ impl ChanPlane {
             // ★★ 2026-10-08 (`V3_USERD_RELAY.md`): a Windows user-work twin with a guest-RAM USERD is
             // born over kayfabe's own USERD and relayed; the guest's slot is only read (`GP_PUT`) and
             // written (`GP_GET`) by a worker. Its guest-RAM view is made here, before any host verb.
+            // ★ 中継は guest RAM に USERD を置く passthrough の twin の全部に掛ける（Windows の user-work に
+            // 限らない）。Nocturne の NVK は user の channel の USERD を sysmem に置き、ホストの IOMMU
+            // （DMA-FQ）はその頁を PTR_HI_HW（`ga100/dev_ram.h:28`、40 bit）より上の IOVA に写すので、
+            // 採用するとホストの RM が `NV_ERR_INVALID_ADDRESS` で断る（`kernel_channel_gv100.c:211-219`、
+            // AD10x は `kchannelIsUserdAddrSizeValid_GA100`、`kernel_channel_ga100.c:38-47`）。
+            // `[measured run3-615, 2026-11-18]` `birth: Other(30)`（0x1e）。
             // ⚠ CONTROL (2026-10-08, owner decision; `KF3_USERD_RELAY_OFF=1`, default off): no relay —
-            // the Windows user-work twin ADOPTS the guest's sysmem USERD like any Passthrough twin.
+            // the twin ADOPTS the guest's sysmem USERD like any Passthrough twin.
             // Only meaningful with the GPU's IOMMU group in identity mode (host RM refuses a USERD
             // whose DMA address is wider than PTR_HI allows; the birth then fails by name, as run61).
             // The route of a permitted Windows user-work channel, decided ONCE for both uses below.
@@ -6810,7 +6805,7 @@ impl ChanPlane {
             }
             let relay_guest = if userd_relay_off() || ring_relay {
                 None
-            } else if a.user_work && matches!(a.userd, Some(kf_arch::UserdMem::Sysmem { .. })) {
+            } else if matches!(a.userd, Some(kf_arch::UserdMem::Sysmem { .. })) {
                 match self.userd_view(a.userd) {
                     Ok(v) => Some(v),
                     Err(e) => {

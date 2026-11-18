@@ -58,7 +58,7 @@ pub const OTHER_TAG_BASE: u64 = 2 << 32;
 
 /// ★ 2026-10-08: the tag `on_other` receives once after EVERY park wait of a worker ends (events or the
 /// [`PARK_MS`] timeout) — a bounded-period tick on the worker, never a vCPU. No fd carries it. Used by
-/// `KF3_RELAY_GET_REFRESH` (the USERD relay's `GP_GET` refresh while a relayed twin lives); a caller
+/// the USERD relay's `GP_GET` refresh while a relayed twin lives; a caller
 /// that ignores it loses nothing.
 pub const TICK_TAG: u64 = u64::MAX;
 

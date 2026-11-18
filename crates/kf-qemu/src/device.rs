@@ -3705,8 +3705,7 @@ impl Device {
                 self.chans.rc_scan();
                 return;
             }
-            // ★ 2026-10-08 (`KF3_RELAY_GET_REFRESH`, default off): the park tick refreshes every
-            // relayed twin's engine-written GP_GET in its guest slot (nothing with the switch off).
+            // ★ the park tick refreshes every relayed twin's engine-written GP_GET in its guest slot.
             if tag == kf_chan::worker::TICK_TAG {
                 let _ = self.chans.relay_refresh_all("the worker tick");
                 return;
@@ -3723,8 +3722,7 @@ impl Device {
             // whenever the guest ARMED this engine's non-stall event, whoever's work it was.
             // Never dropped (an owed paced raise goes out on the worker's tick).
             let verdict = self.chans.nsi_engine_edge(e, |v| {
-                // ★ 2026-10-08 (`KF3_RELAY_GET_REFRESH`): the relayed twins' GP_GET first, so the
-                // guest's handler reads the engine's value (nothing with the switch off).
+                // ★ the relayed twins' GP_GET first, so the guest's handler reads the engine's value.
                 let _ = self.chans.relay_refresh_all("a host non-stall wake");
                 self.latch_and_deliver(v);
             });

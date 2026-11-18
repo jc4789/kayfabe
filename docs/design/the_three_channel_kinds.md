@@ -57,7 +57,7 @@ host-derived). Owner, 2026-10-08: *"so that isn't passthrough then, so it isn't 
 passthrough."* Agreed, and it matters for reasoning: in **plain** Passthrough the hardware writes the
 adopted USERD, so `GP_GET` tracks the engine by construction and a doorbell is all the VMM does. In the
 **relayed** variant kayfabe owns that property and must reproduce it: the guest's `GP_GET` has to follow
-the engine's progress whether or not another doorbell comes (`KF3_RELAY_GET_REFRESH`). Say "relayed
+the engine's progress whether or not another doorbell comes (`kf_chan::userd_relay::refresh`, always on). Say "relayed
 Passthrough" for it, never plain "Passthrough", when `GP_GET`, USERD or the doorbell path is the subject.
 
 ### 1.2 Passthrough completion interrupts: every VM that armed the event is woken (2026-10-08, owner)

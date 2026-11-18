@@ -19,7 +19,7 @@ a host IOMMU identity domain, is out (it touches the owner's live desktop GPU). 
 Passthrough twin adopts the guest's USERD (`kf_chan::passthrough`: "ADOPT AT CREATION"), here through kayfabe's guest-RAM OS descriptor; the
 host IOMMU (`DMA-FQ`) maps that page at IOVA `0x7ff9_f969_b000`, and host RM refuses the channel:
 `kchannelCreateUserdMemDesc_GV100: physical addr size ... is incorrect!` → `NV_ERR_INVALID_ADDRESS` (`ogkm-580:
-kernel_channel_gv100.c:211-219`). Linux guests never hit it: their user channels' USERD is in video memory.
+kernel_channel_gv100.c:211-219`). Linux guests' user channels put USERD in video memory and never hit it; the Nocturne guest's NVK puts it in system memory and does (run3-615, 2026-11-18), so the relay covers every passthrough twin with a guest-RAM USERD.
 
 ## 2. The relay
 
@@ -47,7 +47,7 @@ kayfabe. Two 4-byte cursors are relayed between the guest's slot and this USERD;
 
 ⊘ *Correction (2026-10-08, runs 76-78 at f649d2c3/492fb3f0/42b332b3, above the text it corrects):* the per-doorbell write-back left
 the guest's `GP_GET` at 0 on a twin rung once while the engine had consumed every entry (run76). The follow-up named below is built:
-`kf_chan::userd_relay::refresh` (behind `KF3_RELAY_GET_REFRESH`, default off) writes the engine's `GP_GET` into the guest's slot on
+`kf_chan::userd_relay::refresh` (always on) writes the engine's `GP_GET` into the guest's slot on
 every host non-stall wake (before the guest's interrupt is raised) and on the worker's park tick (`kf_chan::worker::TICK_TAG`), bounded
 to `[0, entries)`, never reading `GP_PUT`, never ringing. The step now takes the relay's lock BLOCKING: with a `try_lock`, a refresh
 holding the lock made a step return "served" and the doorbell was lost (run77). `[measured, run78 at 42b332b3, 2026-10-08]` guest and
