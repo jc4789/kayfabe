@@ -2069,7 +2069,13 @@ fn surf(r: &mut Ring, cl: u32, what: &str, addr: u64, target: &str, enable: bool
 /// fields used to refuse `display=on` on TU10x/TU11x before the guest could boot.
 #[test]
 fn every_family_row_resolves_its_vocabulary() {
-    for version in ["580.65.06", "580.159.04", "590.48.01", "595.91.07", "615.78.08"] {
+    for version in [
+        "580.65.06",
+        "580.159.04",
+        "590.48.01",
+        "595.91.07",
+        "615.78.08",
+    ] {
         let tb = class::for_version(version).unwrap();
         for row in kf_chip::display::ALL {
             let r = Regs::for_ip(version, row.ip_version)
@@ -2646,4 +2652,93 @@ fn ampere_window_semaphores_keep_payload_mode_and_acquire() {
         }
         other => panic!("C67E has the separate acquire semaphore: {other:?}"),
     }
+}
+
+fn ma2(cl: u32, n: &str, a: u32, b: u32) -> u32 {
+    t().a2(cl, n, a, b)
+        .unwrap_or_else(|| panic!("NV{cl:04X}_{n}({a},{b})"))
+}
+
+/// ★ 615 の NVKMS の垂直の空白の semaphore（`ogkm-615.78.08: nvkms-evo3.c:3545-3575`）。core は head の
+/// RG release semaphore 5 を context DMA で名指し、CONTINUOUS、WRITE_AWAKEN、`rasterBlankStart.y` で組む。
+/// arm の後、engine はその head にだけ、制御の語のとおりの線と形で報告する。handle 0 で消える。
+#[test]
+fn an_armed_rg_release_semaphore_is_reported_on_its_running_head() {
+    const C: &str = "HEAD_SET_RG_REL_SEMAPHORE_CONTROL";
+    let mut e = engine();
+    e.alloc(ChannelKind::Core, 0, CLIENT, 1, pb(), 0);
+    let mut r = Ring::new();
+    modeset(&mut r, 3, 1);
+    r.m(
+        ma2(CORE, "HEAD_SET_CONTEXT_DMA_RG_REL_SEMAPHORE", 3, 5),
+        0xcafe_0055,
+    );
+    let mut ctl = put(0, fl(CORE, &format!("{C}_OFFSET")), 0);
+    ctl = put(
+        ctl,
+        fl(CORE, &format!("{C}_PAYLOAD_SIZE")),
+        m(CORE, &format!("{C}_PAYLOAD_SIZE_PAYLOAD_32BIT")),
+    );
+    ctl = put(
+        ctl,
+        fl(CORE, &format!("{C}_REL_MODE")),
+        m(CORE, &format!("{C}_REL_MODE_WRITE_AWAKEN")),
+    );
+    ctl = put(
+        ctl,
+        fl(CORE, &format!("{C}_RUN_MODE")),
+        m(CORE, &format!("{C}_RUN_MODE_CONTINUOUS")),
+    );
+    ctl = put(ctl, fl(CORE, &format!("{C}_RASTER_LINE")), 1084);
+    r.m(ma2(CORE, C, 3, 5), ctl);
+    r.m(m(CORE, "SET_INTERLOCK_FLAGS"), 0)
+        .m(m(CORE, "SET_WINDOW_INTERLOCK_FLAGS"), 0)
+        .m(m(CORE, "UPDATE"), 0);
+    e.step(0, &r.bytes(), r.put(), &mut all_ok);
+    assert_eq!(
+        e.rg_releases(3),
+        vec![RgRelease {
+            head: 3,
+            index: 5,
+            client: CLIENT,
+            at: Place::CtxDma {
+                handle: 0xcafe_0055,
+                offset: 0
+            },
+            value: 0,
+            wide: false,
+            awaken: true,
+            continuous: true,
+            line: 1084,
+        }]
+    );
+    assert!(e.rg_releases(0).is_empty(), "head 0 は走査していない");
+    let mut r2 = Ring::new();
+    r2.m(ma2(CORE, "HEAD_SET_CONTEXT_DMA_RG_REL_SEMAPHORE", 3, 5), 0)
+        .m(m(CORE, "UPDATE"), 0);
+    let mut words = r.words.clone();
+    words.extend_from_slice(&r2.words);
+    let both = Ring { words };
+    e.step(0, &both.bytes(), both.put(), &mut all_ok);
+    assert!(
+        e.rg_releases(3).is_empty(),
+        "handle 0 で semaphore は消える"
+    );
+}
+
+/// method を持つ系統は全部引ける。Turing の core には無く、Blackwell は surface address で名指す。
+#[test]
+fn the_rg_release_semaphore_vocabulary_follows_the_class_table() {
+    let r = Regs::for_ip("615.78.08", 0x0401_0000).unwrap();
+    let t = class::for_version("615.78.08").unwrap();
+    let got = |core: u32| RgSemVocab::resolve(t, core, &r).expect("引ける");
+    assert!(got(0xC57D).is_none());
+    for core in [0xC67D, 0xC77D] {
+        let v = got(core).expect("C6・C7 の core は RG release semaphore を持つ");
+        assert_eq!(v.count, 6);
+        assert!(matches!(v.naming, RgNaming::CtxDma { .. }));
+        assert!(v.value_hi.is_some());
+    }
+    let v = got(0xCA7D).expect("CA7D の core は RG release semaphore を持つ");
+    assert!(matches!(v.naming, RgNaming::Surface { .. }));
 }

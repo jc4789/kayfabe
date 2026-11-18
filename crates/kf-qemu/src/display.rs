@@ -34,7 +34,7 @@ use crate::device::Device;
 use kf_broker::{CursorMode, CursorPoint, CursorWant, FrameCursors, HotTracker, ShownFrame};
 use kf_cuda::display::{ComposeLayer, DisplayGpu, Frame};
 use kf_disp::engine::{
-    Acquire, Aperture, Composition, Effect, Engine, PbLoc, Place, ScanVocab, Vocab,
+    Acquire, Aperture, Composition, Effect, Engine, PbLoc, Place, RgRelease, ScanVocab, Vocab,
 };
 use kf_disp::inst::{CtxDma, Layout, Target};
 use kf_disp::lockstep::CreditGate;
@@ -294,6 +294,8 @@ pub struct RegMap {
     evt_head_timing: (u64, u64),
     head_last_data: u32,
     head_vblank: u32,
+    /// `i < __SIZE_1` の `NV_PDISP_FE_EVT_STAT_HEAD_TIMING_RG_SEM(i)` を bit で（事象の無い系統では空）。
+    head_rg_sem: Vec<u32>,
     rm_intr_en_head_timing: Option<(u64, u64)>,
     rm_intr_stat_head_timing: (u64, u64),
     rm_intr_dispatch: u64,
@@ -480,6 +482,18 @@ impl RegMap {
             evt_head_timing: a2("NV_PDISP_FE_EVT_STAT_HEAD_TIMING")?,
             head_last_data: bit("NV_PDISP_FE_EVT_STAT_HEAD_TIMING_LAST_DATA")?,
             head_vblank: bit("NV_PDISP_FE_EVT_STAT_HEAD_TIMING_VBLANK")?,
+            head_rg_sem: match r.v32("NV_PDISP_FE_EVT_STAT_HEAD_TIMING_RG_SEM__SIZE_1") {
+                None => Vec::new(),
+                Some(n) => (0..n)
+                    .map(|i| {
+                        r.fa("NV_PDISP_FE_EVT_STAT_HEAD_TIMING_RG_SEM", i)
+                            .map(|(_, lo)| 1u32 << lo)
+                            .ok_or_else(|| {
+                                miss(&format!("NV_PDISP_FE_EVT_STAT_HEAD_TIMING_RG_SEM({i})"))
+                            })
+                    })
+                    .collect::<Result<_, _>>()?,
+            },
             rm_intr_en_head_timing: a2("NV_PDISP_FE_RM_INTR_EN_HEAD_TIMING").ok(),
             rm_intr_stat_head_timing: a2("NV_PDISP_FE_RM_INTR_STAT_HEAD_TIMING")?,
             rm_intr_dispatch: v("NV_PDISP_FE_RM_INTR_DISPATCH")?,
@@ -2229,25 +2243,28 @@ impl DisplayPlane {
             );
         }
         let ports = model.ports.clone();
-        // ★ 2026-10-09 EXPERIMENT (`KF3_DISPLAY_HEAD_TIMING_EN_BASE=<hex>`, default off, DIAGNOSTIC): the
-        // value `NV_PDISP_FE_RM_INTR_EN_HEAD_TIMING(h)` (0x611D80) reads back before the guest writes it.
-        // `[measured, VFIO DVI reference boot3, RTX 4070, 2026-10-08/09, traces/windows_reset_20261009
-        // README §13.1 point 3]` real hardware reads `0x3f0060` (firmware's enabled RG_LINE_A/B and
-        // semaphore events; ogkm names only LAST_DATA 1:1 and RG_LINE_A/B 5/6 in the STATUS register)
-        // and the guest read-modify-writes it (`0x3f0062`/`0x3f0060`); kf3 reads back 0 and the guest
-        // writes `0x2`/`0x0`. Per-die firmware state: NOT derived, so never a default without an owner
-        // ruling (derive, never capture).
+        // ★ physical RM が `RM_INTR_EN_HEAD_TIMING(h)` に立てる許可：RG_SEM の事象。ゲストのコードは
+        // この許可を書かず、処理は CPU-RM が行う（`Ports::set_physical_enables`）
+        let rg_sem_en = map.head_rg_sem.iter().fold(0, |a, b| a | b);
+        ports.set_physical_enables(rg_sem_en);
+        // EXPERIMENT（`KF3_DISPLAY_HEAD_TIMING_EN_BASE=<hex>`、既定は切、診断用）：ゲストが書く前に
+        // `RM_INTR_EN_HEAD_TIMING(h)` が返す値の全体。`[measured, VFIO DVI reference boot3, RTX 4070,
+        // 2026-10-08/09, traces/windows_reset_20261009 README §13.1 point 3]` 実物は `0x3f0060` を返す：
+        // 上の RG_SEM の許可と RG_LINE_A/B（6:5）。RG_LINE の許可は引けていない（kf3 は RG_LINE を立てない）。
         if let Some(base) = std::env::var("KF3_DISPLAY_HEAD_TIMING_EN_BASE")
             .ok()
             .and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok())
         {
-            for h in 0..MAX_HEADS {
-                ports.head_timing_en[h].store(base, Ordering::Release);
-            }
+            ports.set_physical_enables(base);
             eprintln!(
                 "kf3: display: EXPERIMENT KF3_DISPLAY_HEAD_TIMING_EN_BASE={base:#x} — 0x611d80 reads back this base (hardware: 0x3f0060)"
             );
         }
+        eprintln!(
+            "kf3: display: RM_INTR_EN_HEAD_TIMING に physical RM の許可 {:#x} を置く（RG_SEM {} 個）",
+            ports.event(EventReg::HeadTimingEn(0)),
+            map.head_rg_sem.len()
+        );
         let wake = Arc::new(Notifier::create().map_err(|e| format!("display eventfd: {e:?}"))?);
         let model: SharedDisplayModel = Arc::new(Mutex::new(model));
         {
@@ -2700,6 +2717,16 @@ impl Io<'_> {
         }
     }
 
+    /// ★ RG release semaphore 一つの書き込み（[`RgRelease`]）。先に +8 へ GPU の時刻（615 の NVKMS が読む
+    /// `NvGpuSemaphore.timeStamp`、`nvgputypes.h:80-85`、`nvkms-rm.c:5369-5420`）、最後に +0 へ payload
+    /// （32 か 64 bit。待つ側が読む語）。
+    fn rg_release(&mut self, r: &RgRelease, gpu_ns: u64) -> Result<(), String> {
+        let (dma, base) = self.at(r.client, 0, r.at, 16)?;
+        self.write(dma, base + 8, &gpu_ns.to_le_bytes())?;
+        let b = r.value.to_le_bytes();
+        self.write(dma, base, if r.wide { &b[..] } else { &b[..4] })
+    }
+
     /// Does acquire `a` hold against guest memory now?
     fn acquired(&mut self, a: &Acquire) -> bool {
         let n = if a.wide { 8 } else { 4 };
@@ -2891,6 +2918,9 @@ impl Device {
         // ★ the display shared-data page (`Statement::SharedData`) and each head's vblank count in it
         let mut shared_data: Option<kf_disp::model::InstMem> = None;
         let mut vblank_counts = [0u32; MAX_HEADS];
+        // この命で断った RG release semaphore（一つにつき一度だけ名指す）
+        let mut rg_refused: std::collections::HashSet<(u32, u32, u32, bool)> =
+            std::collections::HashSet::new();
         let mut io = Io {
             dev: self,
             dp,
@@ -3035,6 +3065,7 @@ impl Device {
                 let channels = dp.model.lock().map_or(0, |mut m| m.reset_life());
                 engine.reset_life();
                 scan.reset_life();
+                rg_refused.clear();
                 held = held_after_life_reset(&held);
                 boot_done = false;
                 windowless_since = None;
@@ -3877,11 +3908,53 @@ impl Device {
                         shared_data = None;
                     }
                 }
+                // ★ head の RG release semaphore。frame edge は垂直の空白の始まり（走査線 BLANK_START.Y）
+                // なので、その線に組まれた CONTINUOUS の release をここで、立てる事象より先に書く
+                // （`kf_disp::engine::RgRelease`）
+                let blank_start = engine
+                    .head_scan_geoms()
+                    .get(h)
+                    .copied()
+                    .flatten()
+                    .map(|g| g.blank_start_y);
+                for r in engine.rg_releases(h as u32) {
+                    if !r.continuous || Some(r.line) != blank_start {
+                        if rg_refused.insert((r.head, r.index, r.line, r.continuous)) {
+                            io.refuse(&format!(
+                                "RG release semaphore head {} index {}：{}、走査線 {}。kf3 が書くのは垂直の空白の始まり（線 {:?}）の CONTINUOUS だけ",
+                                r.head,
+                                r.index,
+                                if r.continuous { "CONTINUOUS" } else { "ONE_TIME" },
+                                r.line,
+                                blank_start
+                            ));
+                        }
+                        continue;
+                    }
+                    match io.rg_release(&r, self.rm.gpu_time_ns().unwrap_or(0)) {
+                        Ok(()) => {
+                            dp.counters.releases.fetch_add(1, Ordering::Relaxed);
+                            if r.awaken
+                                && let Some(&bit) = dp.map.head_rg_sem.get(r.index as usize)
+                            {
+                                dp.ports.raise(EventReg::HeadTiming(h), bit);
+                            }
+                        }
+                        Err(e) => {
+                            if rg_refused.insert((r.head, r.index, u32::MAX, r.continuous)) {
+                                io.refuse(&format!(
+                                    "RG release semaphore head {} index {}：{e}",
+                                    r.head, r.index
+                                ));
+                            }
+                        }
+                    }
+                }
                 let irq =
                     frame_edge_out(dp, &store, h, edge_frame[h], loadv, wtrace, &vsync_traced);
                 dp.counters.lat_edge.finish(pass_t0);
                 raised |= irq != 0;
-                if irq & dp.map.head_vblank != 0 {
+                if irq != 0 {
                     counts[h].vblirq += 1;
                 }
             }

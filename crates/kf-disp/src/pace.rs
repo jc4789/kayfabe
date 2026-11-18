@@ -372,7 +372,7 @@ pub struct HeadCounts {
     pub presents: u64,
     /// Of those, latches holding a tearing (immediate) flip.
     pub tearing: u64,
-    /// Ticks while the guest had the head's vblank interrupt enabled.
+    /// RM に届いた head の事象（許可された事象：LAST_DATA、RG_SEM）を立てた frame edge の数。
     pub vblirq: u64,
 }
 
@@ -385,7 +385,7 @@ pub struct HeadRate {
     pub kms_mhz: u64,
     /// Tearing presents.
     pub tear_mhz: u64,
-    /// Ticks with the vblank interrupt enabled.
+    /// RM に届いた事象を立てた frame edge。
     pub vblirq_mhz: u64,
 }
 

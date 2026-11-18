@@ -340,6 +340,156 @@ enum WindowSemaphores {
     },
 }
 
+/// 二つの引数の method `X(head, index)` = `base + head*s1 + index*s2`。
+type Method2 = (u32, u32, u32);
+
+fn m2((b, s1, s2): Method2, head: u32, index: u32) -> u32 {
+    b + head * s1 + index * s2
+}
+
+/// core が RG release semaphore の置き場を名指す形。[`Naming`] の二つの形を `(head, index)` ごとに持つ。
+#[derive(Debug, Clone, Copy)]
+enum RgNaming {
+    /// `HEAD_SET_CONTEXT_DMA_RG_REL_SEMAPHORE(h, i)` と、制御の語の `OFFSET`（16 byte 単位）。
+    CtxDma { method: Method2, offset: (u8, u8) },
+    /// `HEAD_SET_SURFACE_ADDRESS_HI/LO_RG_REL_SEMAPHORE(h, i)`。
+    Surface {
+        hi: Method2,
+        lo: Method2,
+        addr_lo: (u8, u8),
+        target: (u8, u8),
+        enable: (u8, u8),
+        tgt: [u32; 4],
+    },
+}
+
+/// ★ core の head ごとの RG release semaphore（`HEAD_SET_*RG_REL_SEMAPHORE*(head, index)`、class の表から
+/// 引く）。head の走査が `CONTROL.RASTER_LINE` に来ると、表示エンジンは 16 byte の semaphore に `VALUE`
+/// （32 か 64 bit）を書き、+8 に GPU の時刻を書き、`REL_MODE_WRITE_AWAKEN` なら
+/// `EVT_STAT_HEAD_TIMING(head).RG_SEM(index)` を立てる。615 の NVKMS は KAPI の客の垂直の空白をこの事象から
+/// 取る（`ogkm-615.78.08: nvidia-modeset/src/nvkms-evo3.c:3545-3575` が index 5 を `rasterBlankStart.y`、
+/// CONTINUOUS、WRITE_AWAKEN で組み、`nvkms-rm.c:5369-5475` が +8 の時刻を読んで callback を呼ぶ）。CPU-RM は
+/// この事象を `NVC370_NOTIFIERS_RG_SEM_NOTIFICATION` にする（`kernel_head_0401.c:43-98`）。method の無い class
+/// （Turing の C57D）では `None`。
+#[derive(Debug, Clone, Copy)]
+struct RgSemVocab {
+    /// head ごとの数：`NV_PDISP_FE_EVT_STAT_HEAD_TIMING_RG_SEM__SIZE_1`（一つずつ事象の bit を持つ）。
+    count: u32,
+    naming: RgNaming,
+    control: Method2,
+    value: Method2,
+    value_hi: Option<Method2>,
+    payload: (u8, u8),
+    payload_64: u32,
+    rel_mode: (u8, u8),
+    awaken: u32,
+    run_mode: (u8, u8),
+    continuous: u32,
+    line: (u8, u8),
+}
+
+impl RgSemVocab {
+    fn resolve(t: &ClassTable, core: u32, r: &Regs) -> Result<Option<RgSemVocab>, Unresolved> {
+        let miss = |n: &str| Unresolved(format!("NV{core:04X}_{n}"));
+        let a2 = |n: &str| -> Option<Method2> {
+            let b = t.a2(core, n, 0, 0)?;
+            Some((b, t.a2(core, n, 1, 0)? - b, t.a2(core, n, 0, 1)? - b))
+        };
+        let req = |n: &str| a2(n).ok_or_else(|| miss(&format!("{n}(a,b)")));
+        let f = |n: &str| t.f(core, n).ok_or_else(|| miss(n));
+        let v = |n: &str| t.v(core, n).ok_or_else(|| miss(n));
+        const C: &str = "HEAD_SET_RG_REL_SEMAPHORE_CONTROL";
+        let Some(control) = a2(C) else {
+            return Ok(None);
+        };
+        let naming = if let Some(method) = a2("HEAD_SET_CONTEXT_DMA_RG_REL_SEMAPHORE") {
+            RgNaming::CtxDma {
+                method,
+                offset: f(&format!("{C}_OFFSET"))?,
+            }
+        } else {
+            const LO: &str = "HEAD_SET_SURFACE_ADDRESS_LO_RG_REL_SEMAPHORE";
+            let tv = |n: &str| v(&format!("{LO}_TARGET_{n}"));
+            RgNaming::Surface {
+                hi: req("HEAD_SET_SURFACE_ADDRESS_HI_RG_REL_SEMAPHORE")?,
+                lo: req(LO)?,
+                addr_lo: f(&format!("{LO}_ADDRESS_LO"))?,
+                target: f(&format!("{LO}_TARGET"))?,
+                enable: f(&format!("{LO}_ENABLE"))?,
+                tgt: [
+                    tv("IOVA")?,
+                    tv("PHYSICAL_NVM")?,
+                    tv("PHYSICAL_PCI")?,
+                    tv("PHYSICAL_PCI_COHERENT")?,
+                ],
+            }
+        };
+        const SEM: &str = "NV_PDISP_FE_EVT_STAT_HEAD_TIMING_RG_SEM__SIZE_1";
+        Ok(Some(RgSemVocab {
+            count: r.v32(SEM).ok_or_else(|| Unresolved(SEM.to_string()))?,
+            naming,
+            control,
+            value: req("HEAD_SET_RG_REL_SEMAPHORE_VALUE")?,
+            value_hi: a2("HEAD_SET_RG_REL_SEMAPHORE_VALUE_HI"),
+            payload: f(&format!("{C}_PAYLOAD_SIZE"))?,
+            payload_64: v(&format!("{C}_PAYLOAD_SIZE_PAYLOAD_64BIT"))?,
+            rel_mode: f(&format!("{C}_REL_MODE"))?,
+            awaken: v(&format!("{C}_REL_MODE_WRITE_AWAKEN"))?,
+            run_mode: f(&format!("{C}_RUN_MODE"))?,
+            continuous: v(&format!("{C}_RUN_MODE_CONTINUOUS"))?,
+            line: f(&format!("{C}_RASTER_LINE"))?,
+        }))
+    }
+
+    fn naming(&self, head: u32, index: u32) -> Naming {
+        match self.naming {
+            RgNaming::CtxDma { method, offset } => Naming::CtxDma {
+                method: m2(method, head, index),
+                offset,
+            },
+            RgNaming::Surface {
+                hi,
+                lo,
+                addr_lo,
+                target,
+                enable,
+                tgt,
+            } => Naming::Surface {
+                hi: m2(hi, head, index),
+                lo: m2(lo, head, index),
+                addr_lo,
+                target,
+                enable,
+                tgt,
+            },
+        }
+    }
+}
+
+/// ★ 走査の動いている head で、ARMED の core の状態が名指す RG release semaphore 一つ
+/// （[`Engine::rg_releases`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RgRelease {
+    /// head の番号。
+    pub head: u32,
+    /// head の中の semaphore の番号（事象の bit `RG_SEM(index)`）。
+    pub index: u32,
+    /// core channel の client（context DMA の鍵）。
+    pub client: u32,
+    /// 16 byte の semaphore の置き場。
+    pub at: Place,
+    /// `VALUE`（64 bit の payload なら `VALUE_HI` も）。
+    pub value: u64,
+    /// 64 bit の payload。
+    pub wide: bool,
+    /// `REL_MODE_WRITE_AWAKEN`：head の `RG_SEM(index)` を立てる。
+    pub awaken: bool,
+    /// `RUN_MODE_CONTINUOUS`（毎コマ）。`false` は `ONE_TIME`。
+    pub continuous: bool,
+    /// `RASTER_LINE`：書く走査線。
+    pub line: u32,
+}
+
 /// ★ The per-family method vocabulary the engine interprets — every offset and field RESOLVED from
 /// the derived class table at construction, so a missing name refuses the engine up front instead
 /// of reading as method 0 at run time.
@@ -369,6 +519,7 @@ pub struct Vocab {
     c_sor_control: (u32, u32),
     c_sor_owner: (u8, u8),
     c_ilk_cursor0: (u8, u8),
+    c_rg_sem: Option<RgSemVocab>,
     // notifier control fields (core and window share the layout; the window has no NOTIFY field)
     n_mode: (u8, u8),
     n_mode_awaken: u32,
@@ -486,6 +637,7 @@ impl Vocab {
             c_sor_control: arr(core, "SOR_SET_CONTROL")?,
             c_sor_owner: f(core, "SOR_SET_CONTROL_OWNER_MASK")?,
             c_ilk_cursor0: fa0(core, "SET_INTERLOCK_FLAGS_INTERLOCK_WITH_CURSOR")?,
+            c_rg_sem: RgSemVocab::resolve(t, core, r)?,
             n_mode: f(core, "SET_NOTIFIER_CONTROL_MODE")?,
             n_mode_awaken: v(core, "SET_NOTIFIER_CONTROL_MODE_WRITE_AWAKEN")?,
             n_notify: f(core, "SET_NOTIFIER_CONTROL_NOTIFY")?,
@@ -1945,6 +2097,49 @@ impl Engine {
                     blank_start_y: fld(bs, v.c_blank_y),
                     total_h: m.raster.1,
                     period_ns: m.period_ns,
+                })
+            })
+            .collect()
+    }
+
+    /// ★ head `head` の走査が動いている間に、ARMED の core の状態が名指す RG release semaphore
+    /// （[`RgSemVocab`]）。context DMA の handle が 0 でないか、surface address が ENABLE の index の全部。
+    /// 止まった head、method の無い class、core の無い時は空。
+    #[must_use]
+    pub fn rg_releases(&self, head: u32) -> Vec<RgRelease> {
+        let Some(rv) = self.vocab.c_rg_sem else {
+            return Vec::new();
+        };
+        let Some(core) = self.chans[0].as_ref() else {
+            return Vec::new();
+        };
+        if !self
+            .heads_armed()
+            .iter()
+            .any(|m| m.head == head && m.period_ns > 0)
+        {
+            return Vec::new();
+        }
+        (0..rv.count)
+            .filter_map(|i| {
+                let ctl = core.armed(m2(rv.control, head, i));
+                let at = rv.naming(head, i).place(ctl, |m| core.armed(m))?;
+                let wide = fld(ctl, rv.payload) == rv.payload_64;
+                let lo = u64::from(core.armed(m2(rv.value, head, i)));
+                let hi = match (wide, rv.value_hi) {
+                    (true, Some(h)) => u64::from(core.armed(m2(h, head, i))),
+                    _ => 0,
+                };
+                Some(RgRelease {
+                    head,
+                    index: i,
+                    client: core.client,
+                    at,
+                    value: hi << 32 | lo,
+                    wide,
+                    awaken: fld(ctl, rv.rel_mode) == rv.awaken,
+                    continuous: fld(ctl, rv.run_mode) == rv.continuous,
+                    line: fld(ctl, rv.line),
                 })
             })
             .collect()

@@ -238,6 +238,9 @@ pub struct Ports {
     pub head_timing: [AtomicU32; MAX_HEADS],
     /// `NV_PDISP_FE_RM_INTR_EN_HEAD_TIMING(h)` — which head-timing events reach RM (plain R/W).
     pub head_timing_en: [AtomicU32; MAX_HEADS],
+    /// physical RM がリセットから先、全部の head の `RM_INTR_EN_HEAD_TIMING` に保つ許可
+    /// （[`Ports::set_physical_enables`]）。ゲストの読み・変え・書きはこれを残す。
+    physical_en: AtomicU32,
     /// Per head: frames scanned out (`NV_PDISP_RG_DPCA(h)` FRM_CNT, and the LOADV counter).
     pub frames: [AtomicU32; MAX_HEADS],
     /// Per head: the SOR it lights, plus one (0 = none) — the worker publishes it from the ARMED core
@@ -268,6 +271,7 @@ impl Default for Ports {
             sem_win: AtomicU32::new(0),
             head_timing: core::array::from_fn(|_| AtomicU32::new(0)),
             head_timing_en: core::array::from_fn(|_| AtomicU32::new(0)),
+            physical_en: AtomicU32::new(0),
             frames: core::array::from_fn(|_| AtomicU32::new(0)),
             lit_sor: core::array::from_fn(|_| AtomicU32::new(0)),
             timing: core::array::from_fn(|_| TimingSlot::default()),
@@ -300,7 +304,8 @@ impl Ports {
         }
         for h in 0..MAX_HEADS {
             self.head_timing[h].store(0, Ordering::Release);
-            self.head_timing_en[h].store(0, Ordering::Release);
+            self.head_timing_en[h]
+                .store(self.physical_en.load(Ordering::Acquire), Ordering::Release);
             self.frames[h].store(0, Ordering::Release);
             self.lit_sor[h].store(0, Ordering::Release);
             self.set_head_timing(h, None);
@@ -308,6 +313,20 @@ impl Ports {
         }
         for w in &self.win_head {
             w.store(0, Ordering::Release);
+        }
+    }
+
+    /// ★ physical RM 自身が全部の head の `RM_INTR_EN_HEAD_TIMING` に立てる許可（今と、リセットの後ごと）。
+    /// CPU-RM はここで `LAST_DATA` だけを読み・変え・書きする（`ogkm-615.78.08:
+    /// src/nvidia/src/kernel/gpu/disp/head/arch/v04/kernel_head_0400.c:58-79`）。それでも CPU-RM は
+    /// `RM_INTR_STAT_HEAD_TIMING` に見つけた `RG_SEM(i)` を処理する（`kernel_head_0401.c:43-98`）。
+    /// STAT には許可された事象しか出ないので、その許可は physical RM のもので、kf3 が physical RM である。
+    /// （`[measured, VFIO DVI reference boot3, RTX 4070, 2026-10-08/09, traces/windows_reset_20261009
+    /// README §13.1 point 3]` ゲストが書く前の読み値は `0x3f0060` で、21:16 が `RG_SEM(0..5)`。）
+    pub fn set_physical_enables(&self, bits: u32) {
+        self.physical_en.store(bits, Ordering::Release);
+        for e in &self.head_timing_en {
+            e.store(bits, Ordering::Release);
         }
     }
 
@@ -828,5 +847,23 @@ mod scan_tests {
         p.note_frame_edge_at(MAX_HEADS, 5);
         assert_eq!(p.scan_position_at(MAX_HEADS, 6), None);
         assert!(p.now_ns() >= 1);
+    }
+
+    /// ★ physical RM の RG_SEM の許可は、ゲストの `LAST_DATA` の読み・変え・書き（`kernel_head_0400.c:58-79`）
+    /// とゲストの命のリセットを越えて残り、RG_SEM の事象は RM に届く。
+    #[test]
+    fn physical_enables_survive_the_guests_rmw_and_a_reset() {
+        let p = Ports::default();
+        p.set_physical_enables(0x003f_0000);
+        let en = p.event(EventReg::HeadTimingEn(3));
+        assert_eq!(en, 0x003f_0000);
+        p.guest_write(EventReg::HeadTimingEn(3), en | 0x2);
+        p.raise(EventReg::HeadTiming(3), 1 << 21);
+        assert_eq!(p.rm_head_timing(3), 1 << 21);
+        assert_eq!(p.rm_dispatch(4), 1 << 3);
+        p.guest_write(EventReg::HeadTiming(3), 1 << 21);
+        assert_eq!(p.rm_head_timing(3), 0);
+        p.reset_life();
+        assert_eq!(p.event(EventReg::HeadTimingEn(0)), 0x003f_0000);
     }
 }
