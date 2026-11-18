@@ -498,8 +498,21 @@ pub const COMPOSE_OPAQUE: u32 = 4;
 /// cursor composition `MODE_XOR` (`ogkm-580: clc37d.h:859-861`); alpha and the factors play no
 /// part (see [`plan_cursor`] for why this is a definition, not a measurement).
 pub const COMPOSE_XOR: u32 = 8;
+/// … ★ 10 bit の源：語は 2:10:10:10（`A2R10G10B10`、[`COMPOSE_SWAP_RB`] と合わせて `A2B10G10R10`、
+/// `clc67e.h:148-149`）。読んだ語を、同じ成分の並びの 8:8:8:8 にしてから先へ進む。10 bit の成分は
+/// `(c * 255 + 511) / 1023`（最も近い 8 bit）、2 bit の alpha は `a * 85`。console は 8 bit の面なので、
+/// 落とすのはここだけで、ゲストの面は変えない。
+pub const COMPOSE_WIDE: u32 = 16;
 /// Every flag the kernel knows; a layer carrying another bit is refused before a launch.
-pub const COMPOSE_FLAGS: u32 = COMPOSE_ALPHA | COMPOSE_SWAP_RB | COMPOSE_OPAQUE | COMPOSE_XOR;
+pub const COMPOSE_FLAGS: u32 =
+    COMPOSE_ALPHA | COMPOSE_SWAP_RB | COMPOSE_OPAQUE | COMPOSE_XOR | COMPOSE_WIDE;
+
+/// [`COMPOSE_WIDE`] の語の変え方（kernel と CPU の参照が同じ式を使う）。
+#[must_use]
+pub fn wide_to_8888(w: u32) -> u32 {
+    let c = |shift: u32| ((((w >> shift) & 1023) * 255 + 511) / 1023) << (shift / 10 * 8);
+    c(0) | c(10) | c(20) | ((w >> 30) * 85) << 24
+}
 
 /// ★ One window's program for the compose kernel (`cuda/display/kf_scanout.ptx`, `kf_compose`):
 /// where to read (bounded), where it lands in the head's frame (clipped), and how it blends.
@@ -580,12 +593,14 @@ pub fn plan_layer(
             s.window, s.head
         )))
     };
-    let swap = match c.format {
-        PixelFormat::Xrgb8888 => false,
-        PixelFormat::Xbgr8888 => true,
-        f => {
+    let (swap, wide) = match c.format {
+        PixelFormat::Xrgb8888 => (false, false),
+        PixelFormat::Xbgr8888 => (true, false),
+        PixelFormat::Xrgb2101010 => (false, true),
+        PixelFormat::Xbgr2101010 => (true, true),
+        f @ PixelFormat::Rgb565 => {
             return no(format!(
-                "{f:?} is not composable (the kernel moves 32-bit 8888 pixels)"
+                "{f:?} is not composable (the kernel moves 32-bit pixels)"
             ));
         }
     };
@@ -620,7 +635,8 @@ pub fn plan_layer(
     let opaque = (a_s, b_s, a_d, b_d) == (255, 0, 0, 0);
     let flags = if alpha { COMPOSE_ALPHA } else { 0 }
         | if swap { COMPOSE_SWAP_RB } else { 0 }
-        | if opaque { COMPOSE_OPAQUE } else { 0 };
+        | if opaque { COMPOSE_OPAQUE } else { 0 }
+        | if wide { COMPOSE_WIDE } else { 0 };
     let (block_linear, pitch, bh, x0_bytes, y0, extent) = match c.layout {
         SurfaceLayout::Pitch => (
             false,
@@ -1151,8 +1167,8 @@ pub fn yuv_reference(
 /// store's bytes from [`LayerPlan::src`] (at most [`LayerPlan::extent`] of them are read); `frame`
 /// is the `fw` x `fh` XRGB8888 staging frame, rows `fw * 4` bytes, composed into in place.
 ///
-/// Per pixel, in the kernel's order: the source word (red and blue swapped with
-/// [`COMPOSE_SWAP_RB`]); [`COMPOSE_OPAQUE`] stores it; [`COMPOSE_XOR`] XORs its colour into what
+/// Per pixel, in the kernel's order: the source word (made 8:8:8:8 with [`COMPOSE_WIDE`], then red
+/// and blue swapped with [`COMPOSE_SWAP_RB`]); [`COMPOSE_OPAQUE`] stores it; [`COMPOSE_XOR`] XORs its colour into what
 /// lies below; otherwise `out = (src * fs + below * fd + 127) / 255` per channel (at most 255,
 /// the X byte 0), `fs = clamp(a_s + b_s * a / 255)` and `fd = clamp(a_d + b_d * a / 255)` in
 /// 0..=255 with C's truncating division, `a` the source alpha (255 without [`COMPOSE_ALPHA`]).
@@ -1208,6 +1224,9 @@ pub fn compose_reference(
                 )));
             };
             let mut w = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+            if l.flags & COMPOSE_WIDE != 0 {
+                w = wide_to_8888(w);
+            }
             if l.flags & COMPOSE_SWAP_RB != 0 {
                 w = (w & 0xff00_ff00) | ((w >> 16) & 0xff) | ((w & 0xff) << 16);
             }

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-or-later
- * Bounded SDR: RGB8888 -> DIRECT10 FP16 ILUT -> FP16 blend -> OCSC0 ->
+ * Bounded SDR: RGB8888 or RGB2101010 (flags bit4) -> DIRECT10 FP16 ILUT -> FP16 blend -> OCSC0 ->
  * DIRECT10 unsigned fixed-point OLUT -> RGB8888. LUT snapshots contain four
  * header entries and 1025 RGB/padding entries; no segmented or mirrored mode.
  * All buffer extents are checked by DisplayGpu before launching any kernel.
@@ -163,13 +163,17 @@ extern "C" __attribute__((global)) void kf_color_compose(
             off = gob * 512 + (xb & 15) + ((y & 3) << 4) + (((xb >> 4) & 1) << 6) + (((y >> 2) & 1) << 7) + (((xb >> 5) & 1) << 8);
         }
         U p = *(const U *)((const unsigned char *)src + off);
-        U red = (p >> 16) & 255, green = (p >> 8) & 255, blue = p & 255;
+        /* flags bit4 (WIDE): the word is 2:10:10:10 and the components are UNORM10 */
+        U wide = flags & 16;
+        U red = wide ? (p >> 20) & 1023 : (p >> 16) & 255;
+        U green = wide ? (p >> 10) & 1023 : (p >> 8) & 255;
+        U blue = wide ? p & 1023 : p & 255;
         if (flags & 2) { U t = red; red = blue; blue = t; }
-        /* GetLUTIndex() shifts UNORM8 left two bits. nvUnorm10ToFp16()
-         * divides by 1024, so the default table returns component/256.
+        /* GetLUTIndex() shifts UNORM8 left two bits; a UNORM10 component is the index itself.
+         * nvUnorm10ToFp16() divides by 1024, so the default table returns component/256.
          */
         U cs[3] = { red, green, blue };
-        U alpha = (flags & 1) ? p >> 24 : 255;
+        U alpha = (flags & 1) ? (wide ? (p >> 30) * 85 : p >> 24) : 255;
         int fs = as + bs * (int)alpha / 255;
         int fd = ad + bd * (int)alpha / 255;
         fs = fs < 0 ? 0 : (fs > 255 ? 255 : fs);
@@ -177,8 +181,10 @@ extern "C" __attribute__((global)) void kf_color_compose(
         Q d = ((Q)dy * fw + dx) * 4;
         float v[3];
         for (U c=0; c<3; ++c) {
-            U i = input_entries == 257 ? cs[c] : cs[c] << 2;
-            v[c] = lut ? lookup(lut, i / (float)(input_entries-1), c, interpolate, 1, input_entries) : fp16(cs[c]/255.0f);
+            U i = wide ? (input_entries == 257 ? cs[c] >> 2 : cs[c])
+                       : (input_entries == 257 ? cs[c] : cs[c] << 2);
+            v[c] = lut ? lookup(lut, i / (float)(input_entries-1), c, interpolate, 1, input_entries)
+                       : fp16(cs[c] / (wide ? 1023.0f : 255.0f));
         }
         if (pipeline) {
             matrix_apply(&pipeline->matrices[0], v, 0);

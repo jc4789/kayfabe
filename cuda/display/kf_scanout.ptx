@@ -28,7 +28,9 @@
 // per row, x0b/y0 = the rectangle's origin; the address is kf_disp::scanout::bl_offset).
 // Output pixel (ox + x, oy + row), clipped to fw x fh. flags: bit0 the source has alpha, bit1 swap
 // R/B (ABGR source), bit2 opaque (store the source word), bit3 XOR (2026-10-04, the cursor's
-// MODE_XOR: out = dst XOR (src & 0x00ffffff), alpha and factors unused). Otherwise out = src*fs +
+// MODE_XOR: out = dst XOR (src & 0x00ffffff), alpha and factors unused), bit4 WIDE (the source word
+// is 2:10:10:10; it is made 8:8:8:8 in the same channel order before the swap: each 10-bit channel
+// c -> (c*255 + 511)/1023, the 2-bit alpha a -> a*85; kf_disp::scanout::wide_to_8888). Otherwise out = src*fs +
 // dst*fd per channel, fs = clamp(as + bs*a/255), fd = clamp(ad + bd*a/255), a = source alpha (255
 // without): the host maps SET_COMPOSITION_FACTOR_SELECT onto (as, bs, ad, bd).
 // The CPU reference is kf_disp::scanout::compose_reference; kf-disp's tests/compose_kernel.rs
@@ -54,7 +56,7 @@
 	.param .s32 kf_compose_param_bd
 )
 {
-	.reg .pred 	%p<9>;
+	.reg .pred 	%p<10>;
 	.reg .b32 	%r<64>;
 	.reg .b64 	%rd<24>;
 
@@ -104,6 +106,8 @@
 	and.b32 	%r29, %r12, 4;		// opaque
 	and.b32 	%r52, %r12, 8;		// XOR
 	setp.ne.u32 	%p8, %r52, 0;
+	and.b32 	%r55, %r12, 16;		// WIDE
+	setp.ne.u32 	%p9, %r55, 0;
 	setp.ne.u32 	%p2, %r1, 0;
 	setp.ne.u32 	%p3, %r28, 0;
 	setp.ne.u32 	%p4, %r29, 0;
@@ -141,6 +145,30 @@ $C_bl:
 	add.u64 	%rd8, %rd1, %rd10;
 $C_load:
 	ld.global.nc.u32 	%r40, [%rd8];
+	@!%p9 bra 	$C_narrow;
+	and.b32 	%r56, %r40, 1023;	// channel 0, bits 9:0
+	mul.lo.u32 	%r56, %r56, 255;
+	add.u32 	%r56, %r56, 511;
+	div.u32 	%r56, %r56, 1023;
+	shr.u32 	%r57, %r40, 10;		// channel 1, bits 19:10
+	and.b32 	%r57, %r57, 1023;
+	mul.lo.u32 	%r57, %r57, 255;
+	add.u32 	%r57, %r57, 511;
+	div.u32 	%r57, %r57, 1023;
+	shl.b32 	%r57, %r57, 8;
+	or.b32 	%r56, %r56, %r57;
+	shr.u32 	%r57, %r40, 20;		// channel 2, bits 29:20
+	and.b32 	%r57, %r57, 1023;
+	mul.lo.u32 	%r57, %r57, 255;
+	add.u32 	%r57, %r57, 511;
+	div.u32 	%r57, %r57, 1023;
+	shl.b32 	%r57, %r57, 16;
+	or.b32 	%r56, %r56, %r57;
+	shr.u32 	%r57, %r40, 30;		// alpha, bits 31:30
+	mul.lo.u32 	%r57, %r57, 85;
+	shl.b32 	%r57, %r57, 24;
+	or.b32 	%r40, %r56, %r57;
+$C_narrow:
 	@!%p3 bra 	$C_noswap;
 	and.b32 	%r41, %r40, -16711936;	// 0xff00ff00
 	shr.u32 	%r42, %r40, 16;

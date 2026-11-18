@@ -15,7 +15,8 @@
 
 use kf_disp::pace::{digest, row_sums};
 use kf_disp::scanout::{
-    COMPOSE_ALPHA, COMPOSE_OPAQUE, COMPOSE_SWAP_RB, COMPOSE_XOR, LayerPlan, compose_reference,
+    COMPOSE_ALPHA, COMPOSE_OPAQUE, COMPOSE_SWAP_RB, COMPOSE_WIDE, COMPOSE_XOR, LayerPlan,
+    compose_reference, wide_to_8888,
 };
 use std::collections::HashMap;
 
@@ -481,6 +482,39 @@ fn the_kernel_composes_pitch_layers_as_the_reference_does() {
         fh,
         4,
     );
+}
+
+/// ★ 2:10:10:10 の源（[`COMPOSE_WIDE`]、Nocturne の nvrm の画面の `A2B10G10R10`）：kernel は参照と同じに、
+/// 8:8:8:8 にしてから入れ替え、混ぜる。式は端の値で確かめる（0、最大、丸めの境）。
+#[test]
+fn the_kernel_reads_2_10_10_10_sources_as_the_reference_does() {
+    assert_eq!(wide_to_8888(0), 0);
+    assert_eq!(wide_to_8888(0xffff_ffff), 0xffff_ffff);
+    // 10 bit の 2 は 8 bit の 0.4985… で 0、3 は 0.7478… で 1
+    assert_eq!(wide_to_8888(2 | 3 << 10 | 1 << 30), 1 << 8 | 85 << 24);
+    let (fw, fh) = (64, 12);
+    for (case, flags, f) in [
+        ("opaque", COMPOSE_WIDE | COMPOSE_OPAQUE, BLENDS[0]),
+        (
+            "swapped, opaque",
+            COMPOSE_WIDE | COMPOSE_OPAQUE | COMPOSE_SWAP_RB,
+            BLENDS[0],
+        ),
+        (
+            "swapped, alpha blend",
+            COMPOSE_WIDE | COMPOSE_ALPHA | COMPOSE_SWAP_RB,
+            BLENDS[1],
+        ),
+        ("blend without alpha", COMPOSE_WIDE, BLENDS[3]),
+    ] {
+        same(
+            &format!("2:10:10:10 {case}"),
+            &pitch(layer(flags, f), 300, 3, 1280, (0, 2)),
+            fw.max(300),
+            fh,
+            7,
+        );
+    }
 }
 
 /// ★ §O (2026-10-04): the XOR blend — the colour XORed into a NON-black frame, alpha ignored (the
