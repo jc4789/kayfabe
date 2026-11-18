@@ -663,6 +663,7 @@ fn the_615_gsp_init_reply_carries_the_fn65_facts_as_nvkv_keys() {
     let mut p = StaticInfoPolicy::new(board.clone(), *table_for(v).expect("615 table"))
         .with_engine_caps(caps)
         .with_name(GpuName::declared("Test GPU"), GpuName::declared("TG"));
+    let chip = ga106::host().chip_info;
     let cmd = kf_gsp::IncomingGmcapi {
         header: GmcapiHeader {
             command: CMD_GSP_INIT,
@@ -673,6 +674,12 @@ fn the_615_gsp_init_reply_carries_the_fn65_facts_as_nvkv_keys() {
         data: Vec::new(),
         elements: 1,
     };
+    let refused = p.respond_gmcapi(&cmd).expect("GSP_INIT is answered");
+    assert_ne!(
+        refused.status, NV_OK,
+        "chip の行が無ければ、GSP_INIT の返事は断る"
+    );
+    let mut p = p.with_chip(chip);
     let r = p.respond_gmcapi(&cmd).expect("GSP_INIT is answered");
     assert_eq!(r.status, NV_OK);
     let entries = decode(&words_of(&r.data)).expect("NVKV");
@@ -726,6 +733,15 @@ fn the_615_gsp_init_reply_carries_the_fn65_facts_as_nvkv_keys() {
     assert_eq!(
         find(0, sc::GPU_GID_SHA1),
         NvkvValue::Bytes(p.gid().as_bytes().to_vec())
+    );
+    assert_eq!(
+        find(0, sc::CHIP_SUB_REV),
+        NvkvValue::U32(u32::from(chip.chip_sub_rev))
+    );
+    assert_eq!(find(0, sc::EMULATION_REV1), NvkvValue::U32(0));
+    assert_eq!(
+        find(0, sc::BRANDING),
+        NvkvValue::U64(u64::from(chip.is_cmp_sku) << 8)
     );
     let NvkvValue::U64s(masks) = find(1, sc::ENGINE_MASK) else {
         panic!("ENGINE_MASK is ARRAY64");

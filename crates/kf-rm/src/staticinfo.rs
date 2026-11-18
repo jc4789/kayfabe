@@ -193,6 +193,9 @@ pub struct StaticInfoPolicy {
     short_name: Option<GpuName>,
     gr_caps: [u8; kf_abi::grstatic::GR_CAPS_TBL_SIZE],
     engine_caps: [u32; kf_abi::gspstaticinfo::ENGINE_CAPS_WORDS],
+    /// 615 から CHIP_INFO の control が無くなり、その事実は `GSP_INIT` の鍵で渡る
+    /// （[`StaticInfoPolicy::with_chip`]）。fn 65 の本体には入らない。
+    chip: Option<kf_abi::chipinfo::ChipInfoRow>,
     /// ★ The boot display's console ([`ConsoleSeat`]); `None` serves the board's table, as before.
     console: Option<ConsoleSeat>,
 }
@@ -230,6 +233,7 @@ impl StaticInfoPolicy {
             short_name: None,
             gr_caps: [0; kf_abi::grstatic::GR_CAPS_TBL_SIZE],
             engine_caps: [0; kf_abi::gspstaticinfo::ENGINE_CAPS_WORDS],
+            chip: None,
             console: None,
         }
     }
@@ -329,6 +333,15 @@ impl StaticInfoPolicy {
         caps: [u32; kf_abi::gspstaticinfo::ENGINE_CAPS_WORDS],
     ) -> StaticInfoPolicy {
         self.engine_caps = caps;
+        self
+    }
+
+    /// 610 までは `INTERNAL_GPU_GET_CHIP_INFO` が答えた chip の行（[`crate::inittables`] と同じ
+    /// `HostFacts::chip_info`）。615 ではこの行の `chipSubRev` と `isCmpSku` が `GSP_INIT` の鍵になる
+    /// （`ogkm-615.78.08: kernel_gsp.c:7748-7749,7804`。CHIP_INFO の番号は 615 の表に無い）。
+    #[must_use]
+    pub fn with_chip(mut self, row: kf_abi::chipinfo::ChipInfoRow) -> StaticInfoPolicy {
+        self.chip = Some(row);
         self
     }
 
@@ -490,7 +503,23 @@ impl StaticInfoPolicy {
     /// 写せない engine の印、または表に収まらない region の数を、文で返す。
     pub fn static_config_kv(&self, regions: &[FbRegion]) -> Result<Vec<u8>, String> {
         use kf_abi::gmcapi::sc;
+        let chip = self
+            .chip
+            .as_ref()
+            .ok_or("chip の行（chipSubRev、isCmpSku）が渡されていない")?;
         let mut w = kf_abi::nvkv::NvkvWriter::new();
+        // 610 までの CHIP_INFO の答え（`kf_abi::chipinfo::encode_chip_info`）と同じ三つの事実。
+        w.imm32(0, sc::CHIP_SUB_REV, u32::from(chip.chip_sub_rev));
+        w.imm32(
+            0,
+            sc::EMULATION_REV1,
+            kf_abi::chipinfo::EMULATION_REV1_REAL_SILICON,
+        );
+        w.seq64(
+            0,
+            sc::BRANDING,
+            &[u64::from(chip.is_cmp_sku) * sc::BRANDING_IS_CMP_SKU],
+        );
         if let Some(n) = self.name {
             w.string8(0, sc::GPU_NAME_STRING, n.as_str().as_bytes());
         }

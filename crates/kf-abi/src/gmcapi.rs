@@ -119,6 +119,14 @@ impl GmcapiHeader {
 /// 読み手は `kernel_gsp.c:7729-7862` の `_kgspStaticInfoKeyHandler`。知っている鍵の型か数が違えば
 /// 読み手は止まり、起動が `NV_ERR_INVALID_ARGUMENT` で失敗する。知らない鍵は読み飛ばす。
 pub mod sc {
+    /// `U32`（`gmcapi_gsp_config.h:33`）。読み手は `pSCI->chipSubRev`（`kernel_gsp.c:7748`）。
+    pub const CHIP_SUB_REV: u16 = 0x0004;
+    /// `U32`（`gmcapi_gsp_config.h:34`）。読み手は `pSCI->emulationRev1`（`kernel_gsp.c:7749`）。
+    pub const EMULATION_REV1: u16 = 0x0005;
+    /// `U64` の旗（`gmcapi_gsp_config.h:81-90`）。読み手は `kernel_gsp.c:7793-7805`。
+    pub const BRANDING: u16 = 0x1000;
+    /// `BRANDING_IS_CMP_SKU 8:8`（`gmcapi_gsp_config.h:90`）。
+    pub const BRANDING_IS_CMP_SKU: u64 = 1 << 8;
     /// `U32`。`NV2080_CTRL_CMD_FB_GET_FB_REGION_INFO_MAX_ENTRIES` を越えると断られる。
     /// 索引付きの鍵より先に送る（索引は `numFBRegions` 未満でなければ断られる）。
     pub const FB_REGION_COUNT: u16 = 0x0010;
