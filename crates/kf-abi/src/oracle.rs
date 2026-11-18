@@ -638,6 +638,17 @@ pub const CAPTURE_RELIANCE: &[CaptureReliance] = &[
               truncated C row (64 of 72 bytes kept) is never decoded. The other two sites only \
               name the id (the served-universe count and the replay's exception set)",
     },
+    // ★ `0x20800b03` INTERNAL_STATIC_KGR_GET_SM_ISSUE_RATE_MODIFIER_V2 は、ホストの利用者向けの
+    // GR_GET_SM_ISSUE_RATE_MODIFIER_V2 から答える（`kf_abi::grstatic` の終わりの節）。
+    CaptureReliance {
+        cmd: 0x2080_0b03,
+        read_end: 0,
+        sites: &["crates/kf-abi/src/grstatic.rs"],
+        why: "NOT A READ of the capture. The answer is the host die's own \
+              GR_GET_SM_ISSUE_RATE_MODIFIER_V2 list (a host fact queried at VM start), placed in \
+              engine 0 at the measured layout; the truncated C row (8192 of 16352 bytes kept) is \
+              never decoded. The site only pins the measured id to the SDK's",
+    },
     // ⊘ 2026-09-26: the two §16.56 rows (`0x20800a34`, `0x20800b03`) are REMOVED. Their only
     // site was `tests/tests/admitted_is_served.rs` — a membership list, never a read — and that
     // suite moved to `archive/tests/` with the pre-v3 tree, so nothing live names either id any

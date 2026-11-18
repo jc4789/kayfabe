@@ -52,10 +52,13 @@ fn the_gate_is_not_vacuous_because_the_must_serve_classes_are_not_empty() {
     // ⚠ 14 -> 15 at v3-gfx: `0x20800a2c` moved here from `AmputationIntended` — the same
     // misreading a fourth time: boot tolerates the refusal, but the guest's client zcull query
     // (graphics) is served from the cache the refusal leaves NULL.
+    // ⚠ 15 -> 17：`0x20800a30`（PPC）と `0x20800a2e`（ROP）が `AmputationIntended` から移った。起動は
+    // 断っても通るが、ゲストの利用者向けの `GR_GET_PPC_MASK` と `GR_GET_ROP_INFO` は、断りが NULL のまま
+    // 残す cache だけから答える。
     assert_eq!(
         must.len(),
-        15,
-        "eleven unsurvivable amputations and four silent fail-opens"
+        17,
+        "eleven unsurvivable amputations and six silent fail-opens"
     );
     let cmds: Vec<u32> = must.iter().map(|c| c.cmd).collect();
     assert_eq!(
@@ -72,7 +75,9 @@ fn the_gate_is_not_vacuous_because_the_must_serve_classes_are_not_empty() {
             0x2080_0a2a,
             0x2080_0a26,
             0x2080_0a22,
+            0x2080_0a30,
             0x2080_0a2c,
+            0x2080_0a2e,
             0x2080_0a3d,
             0x2080_0a48,
             0x2080_0a32,
@@ -89,6 +94,8 @@ fn the_gate_is_not_vacuous_because_the_must_serve_classes_are_not_empty() {
             "KernelCE",
             "KernelGmmu",
             "OBJGVASPACE",
+            "KernelGraphics",
+            "KernelGraphics",
             "KernelGraphics",
             "KernelGraphics",
             "KernelGraphics",
@@ -186,9 +193,9 @@ fn the_triage_universe_is_pinned_so_shortening_it_is_a_red_test() {
             // corroboration is the C's captured init-control table instead, which is a
             // different artifact of the same real GA106. See kf_abi::grstatic.
             0x2080_0a22, // KernelGraphics — global SM order                 SERVED
-            0x2080_0a30, // KernelGraphics — PPC masks
+            0x2080_0a30, // KernelGraphics — PPC masks                       SERVED
             0x2080_0a2c, // KernelGraphics — zcull info
-            0x2080_0a2e, // KernelGraphics — ROP info
+            0x2080_0a2e, // KernelGraphics — ROP info                        SERVED
             0x2080_0a3d, // KernelGraphics — FECS record size                SERVED
             0x2080_0a3f, // KernelGraphics — FECS trace defines
             0x2080_0a48, // KernelGraphics — PDB properties                  SERVED
@@ -222,7 +229,7 @@ fn every_triaged_control_carries_an_argument_and_cites_something() {
             c.engine
         );
         assert!(
-            c.why.contains("ogkm-580:") || c.why.contains("C:"),
+            c.why.contains("ogkm-580:") || c.why.contains("ogkm-615.78.08:") || c.why.contains("C:"),
             "{:#x} ({}) cites no source",
             c.cmd,
             c.engine

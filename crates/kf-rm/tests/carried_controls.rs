@@ -189,3 +189,77 @@ fn every_carried_control_is_the_bench_answer_carried_by_name() {
         "only {checked} (control, version) carries were checked"
     );
 }
+
+/// ★ ホストの利用者向けの control から答える四つ（`kf_abi::grstatic` の終わりの節）を、615.78.08 の
+/// ゲストに、その版の測った形で答える。ホストの値はこの試験の入力で、どの die の値でもない。
+#[test]
+fn the_four_host_gr_tables_reach_a_615_guest_at_its_own_layout() {
+    use kf_abi::generated::matrix as m;
+    let v = DriverVersion {
+        major: 615,
+        minor: 78,
+        patch: 8,
+    };
+    let mut facts = ga106::host_facts();
+    facts.gr_rop_info = Some(kf_abi::grstatic::RopInfo {
+        unit_count: 40,
+        operations_factor: 2,
+        operations_count: 80,
+    });
+    facts.gr_ppc_masks = Some(vec![0x3, 0x3, 0x1, 0x3, 0x2]);
+    facts.gr_sm_issue_rate_modifier_v2 = Some(vec![(1, 0x10), (4, 0x40)]);
+    facts.gr_sm_issue_throttle_ctrl = Some(vec![(2, 0x20)]);
+    let facts = std::sync::Arc::new(facts);
+    let t = table_for(v).expect("615 is served");
+    let wire = t.rm_control_wire();
+    let ask = |w: WantedTable, runs: &'static kf_abi::matrix::StructRuns| -> (Resolved, Vec<u8>) {
+        let glay = Resolved::of(runs, v).expect("615 layout");
+        let mut p = InitTablePolicy::new(ga106::board(), facts.clone(), *t);
+        let r = p
+            .respond(&command(v, w.cmd_id(), &vec![0u8; glay.size()]))
+            .unwrap_or_else(|| panic!("{w:?} declined at {v}"));
+        assert_eq!(r.rpc_result, 0, "{w:?} refused at {v}");
+        let body = r.body[wire.params_off..wire.params_off + glay.size()].to_vec();
+        (glay, body)
+    };
+    let word = |b: &[u8], off: usize| u32::from_le_bytes(b[off..off + 4].try_into().expect("4"));
+
+    let (l, b) = ask(WantedTable::GrRopInfo, &m::NV2080_CTRL_INTERNAL_STATIC_KGR_GET_ROP_INFO_PARAMS);
+    assert_eq!(word(&b, l.need("engineRopInfo[].ropUnitCount").expect("f").off()), 40);
+    assert_eq!(word(&b, l.need("engineRopInfo[].ropOperationsFactor").expect("f").off()), 2);
+    assert_eq!(word(&b, l.need("engineRopInfo[].ropOperationsCount").expect("f").off()), 80);
+
+    let (l, b) = ask(WantedTable::GrPpcMasks, &m::NV2080_CTRL_INTERNAL_STATIC_KGR_GET_PPC_MASKS_PARAMS);
+    assert_eq!(l.size(), 2048, "615 の mask[] は 64 個");
+    let base = l.need("enginePpcMasks[].mask").expect("f").off();
+    let masks: Vec<u32> = (0..5).map(|g| word(&b, base + 4 * g)).collect();
+    assert_eq!(masks, vec![0x3, 0x3, 0x1, 0x3, 0x2]);
+    assert!(b[base + 20..].iter().all(|x| *x == 0), "GPC 5 から先と engine 1 から先は 0");
+
+    for (w, runs, size, index, data, want) in [
+        (
+            WantedTable::GrSmIssueRateModifierV2,
+            &m::NV2080_CTRL_INTERNAL_STATIC_KGR_GET_SM_ISSUE_RATE_MODIFIER_V2_PARAMS,
+            "smIssueRateModifierV2[].smIssueRateModifierListSize",
+            "smIssueRateModifierV2[].smIssueRateModifierList[].index",
+            "smIssueRateModifierV2[].smIssueRateModifierList[].data",
+            vec![(1u32, 0x10u32), (4, 0x40)],
+        ),
+        (
+            WantedTable::GrSmIssueThrottleCtrl,
+            &m::NV2080_CTRL_INTERNAL_STATIC_KGR_GET_SM_ISSUE_THROTTLE_CTRL_PARAMS,
+            "smIssueThrottleCtrl[].smIssueThrottleCtrlListSize",
+            "smIssueThrottleCtrl[].smIssueThrottleCtrlList[].index",
+            "smIssueThrottleCtrl[].smIssueThrottleCtrlList[].data",
+            vec![(2, 0x20)],
+        ),
+    ] {
+        let (l, b) = ask(w, runs);
+        assert_eq!(word(&b, l.need(size).expect("f").off()) as usize, want.len());
+        let (i0, d0) = (l.need(index).expect("f").off(), l.need(data).expect("f").off());
+        for (k, (ix, d)) in want.iter().enumerate() {
+            assert_eq!(word(&b, i0 + 8 * k), *ix, "{w:?} index {k}");
+            assert_eq!(word(&b, d0 + 8 * k), *d, "{w:?} data {k}");
+        }
+    }
+}

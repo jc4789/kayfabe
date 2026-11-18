@@ -220,6 +220,37 @@ impl ValueRuns {
             _ => panic!("the constant is absent (or wider than 32 bits) at the measured tags"),
         }
     }
+
+    /// ★ 測った版のうち、在る版では全部同じ値の定数を `const` で読む。古い版に無いのは許す（その版の
+    /// driver は、その番号の control を送らない）。在った後の版で無くなる sweep と、値が変わる sweep は、
+    /// 使う所で組みの失敗になる。
+    #[must_use]
+    pub const fn where_present_u32(&self) -> u32 {
+        let n = self.runs.len();
+        let x = match self.runs[n - 1].value {
+            Some(x) if x <= u32::MAX as u64 => x,
+            _ => panic!("the constant is absent (or wider than 32 bits) at the newest measured tags"),
+        };
+        let mut seen = false;
+        let mut i = 0;
+        while i < n {
+            match self.runs[i].value {
+                Some(y) => {
+                    assert!(
+                        y == x,
+                        "the measured value varies across tags: read it per version (at_u32)"
+                    );
+                    seen = true;
+                }
+                None => assert!(
+                    !seen,
+                    "the constant vanishes at a later tag: read it per version (at_u32)"
+                ),
+            }
+            i += 1;
+        }
+        x as u32
+    }
 }
 
 /// A consumed field that a measured layout does not have — the unit of the per-version gap

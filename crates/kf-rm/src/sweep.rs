@@ -607,12 +607,13 @@ pub static SWEEP_TRIAGE: &[SweepControl] = &[
     SweepControl {
         cmd: 0x2080_0a30,
         engine: "KernelGraphics",
-        disposition: SweepDisposition::AmputationIntended,
-        why: "GET_PPC_MASKS; kgraphicsLoadStaticInfo converts NV_ERR_NOT_SUPPORTED to NV_OK \
-              explicitly, with the comment \"Some chips don't support this call, so just \
-              keep the pPpcMasks pointer as NULL, but don't return error\" (ogkm-580: \
-              kernel_graphics.c:1316-1327). ★ The caller's own tolerance, written down by \
-              NVIDIA — refusing IS the sanctioned way to say this chip has no PPC masks",
+        disposition: SweepDisposition::RefusalFailsOpen,
+        why: "GET_PPC_MASKS. Boot survives a refusal: kgraphicsLoadStaticInfo converts \
+              NV_ERR_NOT_SUPPORTED to NV_OK and leaves pPpcMasks NULL (ogkm-615.78.08: \
+              kernel_graphics.c:1304-1332). ⊘ But the client control GR_GET_PPC_MASK is served \
+              by the guest's CPU-RM from that cache ALONE (kernel_graphics.c:3713-3723), so a \
+              refusal answers NV_ERR_NOT_SUPPORTED to every client. Served, engine 0 from the \
+              host's own unprivileged GR_GET_PPC_MASK, GPC by GPC",
     },
     SweepControl {
         cmd: 0x2080_0a2c,
@@ -632,13 +633,13 @@ pub static SWEEP_TRIAGE: &[SweepControl] = &[
     SweepControl {
         cmd: 0x2080_0a2e,
         engine: "KernelGraphics",
-        disposition: SweepDisposition::AmputationIntended,
-        why: "GET_ROP_INFO, the same shape as 0x20800a2c and the same reason (ogkm-580: \
-              kernel_graphics.c:1375-1386): its MIG-only else-if leaves 0x56 in `status`, and \
-              SM_ISSUE_RATE_MODIFIER's call at :1391 overwrites it — and that one \
-              normalises NV_ERR_NOT_SUPPORTED to NV_OK unconditionally at :1410. ⊘ The \
-              oracle's own GA106 answered ROP_INFO with three zeros anyway \
-              (C: mode2_initctrl_ga106.h:6224 = 0x20800a2e)",
+        disposition: SweepDisposition::RefusalFailsOpen,
+        why: "GET_ROP_INFO. Boot survives a refusal: its MIG-only else-if leaves 0x56 in \
+              `status`, and SM_ISSUE_RATE_MODIFIER's call overwrites it (ogkm-615.78.08: \
+              kernel_graphics.c:1363-1393). ⊘ But the refusal leaves pRopInfo NULL, and the \
+              client control GR_GET_ROP_INFO is served by the guest's CPU-RM from that cache \
+              ALONE (kernel_graphics.c:4068). Served, engine 0 from the host's own \
+              unprivileged GR_GET_ROP_INFO",
     },
     SweepControl {
         cmd: 0x2080_0a3d,

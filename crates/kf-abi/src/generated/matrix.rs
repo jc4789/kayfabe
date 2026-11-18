@@ -5871,6 +5871,40 @@ pub const NV2080_CTRL_GR_GET_NUM_TPCS_FOR_GPC_PARAMS: StructRuns = StructRuns {
     ],
 };
 
+const NV2080_CTRL_GR_GET_PPC_MASK_PARAMS_L0: Layout = Layout {
+    size: 24,
+    fields: &[
+        f("gpcId", 16, 4, 0),
+        f("grRouteInfo", 0, 16, 0),
+        f("grRouteInfo.flags", 0, 4, 0),
+        f("grRouteInfo.route", 8, 8, 0),
+        f("ppcMask", 20, 4, 0),
+    ],
+};
+/// `NV2080_CTRL_GR_GET_PPC_MASK_PARAMS` — 1 distinct consumed layout(s) over 1 run(s).
+pub const NV2080_CTRL_GR_GET_PPC_MASK_PARAMS: StructRuns = StructRuns {
+    name: "NV2080_CTRL_GR_GET_PPC_MASK_PARAMS",
+    runs: &[
+        r(v(535, 309, 1), v(620, 70, 6), Some(&NV2080_CTRL_GR_GET_PPC_MASK_PARAMS_L0)), // 535.309.01 … 620.70.06
+    ],
+};
+
+const NV2080_CTRL_GR_GET_ROP_INFO_PARAMS_L0: Layout = Layout {
+    size: 12,
+    fields: &[
+        f("ropOperationsCount", 8, 4, 0),
+        f("ropOperationsFactor", 4, 4, 0),
+        f("ropUnitCount", 0, 4, 0),
+    ],
+};
+/// `NV2080_CTRL_GR_GET_ROP_INFO_PARAMS` — 1 distinct consumed layout(s) over 1 run(s).
+pub const NV2080_CTRL_GR_GET_ROP_INFO_PARAMS: StructRuns = StructRuns {
+    name: "NV2080_CTRL_GR_GET_ROP_INFO_PARAMS",
+    runs: &[
+        r(v(535, 309, 1), v(620, 70, 6), Some(&NV2080_CTRL_GR_GET_ROP_INFO_PARAMS_L0)), // 535.309.01 … 620.70.06
+    ],
+};
+
 const NV2080_CTRL_GR_GET_SM_ISSUE_RATE_MODIFIER_PARAMS_L0: Layout = Layout {
     size: 32,
     fields: &[
@@ -5893,6 +5927,44 @@ pub const NV2080_CTRL_GR_GET_SM_ISSUE_RATE_MODIFIER_PARAMS: StructRuns = StructR
     name: "NV2080_CTRL_GR_GET_SM_ISSUE_RATE_MODIFIER_PARAMS",
     runs: &[
         r(v(535, 309, 1), v(620, 70, 6), Some(&NV2080_CTRL_GR_GET_SM_ISSUE_RATE_MODIFIER_PARAMS_L0)), // 535.309.01 … 620.70.06
+    ],
+};
+
+const NV2080_CTRL_GR_GET_SM_ISSUE_RATE_MODIFIER_V2_PARAMS_L0: Layout = Layout {
+    size: 2044,
+    fields: &[
+        f("smIssueRateModifierList", 4, 2040, 8),
+        f("smIssueRateModifierListSize", 0, 4, 0),
+        f("smIssueRateModifierList[]", 4, 8, 0),
+        f("smIssueRateModifierList[].data", 8, 4, 0),
+        f("smIssueRateModifierList[].index", 4, 4, 0),
+    ],
+};
+/// `NV2080_CTRL_GR_GET_SM_ISSUE_RATE_MODIFIER_V2_PARAMS` — 1 distinct consumed layout(s) over 2 run(s).
+pub const NV2080_CTRL_GR_GET_SM_ISSUE_RATE_MODIFIER_V2_PARAMS: StructRuns = StructRuns {
+    name: "NV2080_CTRL_GR_GET_SM_ISSUE_RATE_MODIFIER_V2_PARAMS",
+    runs: &[
+        r(v(535, 309, 1), v(570, 148, 8), None), // 535.309.01 … 570.148.08
+        r(v(575, 51, 2), v(620, 70, 6), Some(&NV2080_CTRL_GR_GET_SM_ISSUE_RATE_MODIFIER_V2_PARAMS_L0)), // 575.51.02 … 620.70.06
+    ],
+};
+
+const NV2080_CTRL_GR_GET_SM_ISSUE_THROTTLE_CTRL_PARAMS_L0: Layout = Layout {
+    size: 2044,
+    fields: &[
+        f("smIssueThrottleCtrlList", 4, 2040, 8),
+        f("smIssueThrottleCtrlListSize", 0, 4, 0),
+        f("smIssueThrottleCtrlList[]", 4, 8, 0),
+        f("smIssueThrottleCtrlList[].data", 8, 4, 0),
+        f("smIssueThrottleCtrlList[].index", 4, 4, 0),
+    ],
+};
+/// `NV2080_CTRL_GR_GET_SM_ISSUE_THROTTLE_CTRL_PARAMS` — 1 distinct consumed layout(s) over 2 run(s).
+pub const NV2080_CTRL_GR_GET_SM_ISSUE_THROTTLE_CTRL_PARAMS: StructRuns = StructRuns {
+    name: "NV2080_CTRL_GR_GET_SM_ISSUE_THROTTLE_CTRL_PARAMS",
+    runs: &[
+        r(v(535, 309, 1), v(575, 64, 5), None), // 535.309.01 … 575.64.05
+        r(v(580, 65, 6), v(620, 70, 6), Some(&NV2080_CTRL_GR_GET_SM_ISSUE_THROTTLE_CTRL_PARAMS_L0)), // 580.65.06 … 620.70.06
     ],
 };
 
@@ -6919,6 +6991,27 @@ pub const NV2080_CTRL_INTERNAL_STATIC_KGR_GET_SM_ISSUE_RATE_MODIFIER_V2_PARAMS: 
     runs: &[
         r(v(535, 309, 1), v(570, 148, 8), None), // 535.309.01 … 570.148.08
         r(v(575, 51, 2), v(620, 70, 6), Some(&NV2080_CTRL_INTERNAL_STATIC_KGR_GET_SM_ISSUE_RATE_MODIFIER_V2_PARAMS_L0)), // 575.51.02 … 620.70.06
+    ],
+};
+
+const NV2080_CTRL_INTERNAL_STATIC_KGR_GET_SM_ISSUE_THROTTLE_CTRL_PARAMS_L0: Layout = Layout {
+    size: 16352,
+    fields: &[
+        f("smIssueThrottleCtrl", 0, 16352, 2044),
+        f("smIssueThrottleCtrl[]", 0, 2044, 0),
+        f("smIssueThrottleCtrl[].smIssueThrottleCtrlList", 4, 2040, 8),
+        f("smIssueThrottleCtrl[].smIssueThrottleCtrlListSize", 0, 4, 0),
+        f("smIssueThrottleCtrl[].smIssueThrottleCtrlList[]", 4, 8, 0),
+        f("smIssueThrottleCtrl[].smIssueThrottleCtrlList[].data", 8, 4, 0),
+        f("smIssueThrottleCtrl[].smIssueThrottleCtrlList[].index", 4, 4, 0),
+    ],
+};
+/// `NV2080_CTRL_INTERNAL_STATIC_KGR_GET_SM_ISSUE_THROTTLE_CTRL_PARAMS` — 1 distinct consumed layout(s) over 2 run(s).
+pub const NV2080_CTRL_INTERNAL_STATIC_KGR_GET_SM_ISSUE_THROTTLE_CTRL_PARAMS: StructRuns = StructRuns {
+    name: "NV2080_CTRL_INTERNAL_STATIC_KGR_GET_SM_ISSUE_THROTTLE_CTRL_PARAMS",
+    runs: &[
+        r(v(535, 309, 1), v(575, 64, 5), None), // 535.309.01 … 575.64.05
+        r(v(580, 65, 6), v(620, 70, 6), Some(&NV2080_CTRL_INTERNAL_STATIC_KGR_GET_SM_ISSUE_THROTTLE_CTRL_PARAMS_L0)), // 580.65.06 … 620.70.06
     ],
 };
 
@@ -13104,11 +13197,45 @@ pub const CTRL_CMDS_NV2080_CTRL_CMD_GR_GET_NUM_TPCS_FOR_GPC: ValueRuns = ValueRu
     ],
 };
 
+/// `ctrl_cmds:NV2080_CTRL_CMD_GR_GET_PPC_MASK`
+pub const CTRL_CMDS_NV2080_CTRL_CMD_GR_GET_PPC_MASK: ValueRuns = ValueRuns {
+    name: "ctrl_cmds:NV2080_CTRL_CMD_GR_GET_PPC_MASK",
+    runs: &[
+        r(v(535, 309, 1), v(620, 70, 6), Some(0x20801233)), // 535.309.01 … 620.70.06
+    ],
+};
+
+/// `ctrl_cmds:NV2080_CTRL_CMD_GR_GET_ROP_INFO`
+pub const CTRL_CMDS_NV2080_CTRL_CMD_GR_GET_ROP_INFO: ValueRuns = ValueRuns {
+    name: "ctrl_cmds:NV2080_CTRL_CMD_GR_GET_ROP_INFO",
+    runs: &[
+        r(v(535, 309, 1), v(620, 70, 6), Some(0x20801213)), // 535.309.01 … 620.70.06
+    ],
+};
+
 /// `ctrl_cmds:NV2080_CTRL_CMD_GR_GET_SM_ISSUE_RATE_MODIFIER`
 pub const CTRL_CMDS_NV2080_CTRL_CMD_GR_GET_SM_ISSUE_RATE_MODIFIER: ValueRuns = ValueRuns {
     name: "ctrl_cmds:NV2080_CTRL_CMD_GR_GET_SM_ISSUE_RATE_MODIFIER",
     runs: &[
         r(v(535, 309, 1), v(620, 70, 6), Some(0x20801230)), // 535.309.01 … 620.70.06
+    ],
+};
+
+/// `ctrl_cmds:NV2080_CTRL_CMD_GR_GET_SM_ISSUE_RATE_MODIFIER_V2`
+pub const CTRL_CMDS_NV2080_CTRL_CMD_GR_GET_SM_ISSUE_RATE_MODIFIER_V2: ValueRuns = ValueRuns {
+    name: "ctrl_cmds:NV2080_CTRL_CMD_GR_GET_SM_ISSUE_RATE_MODIFIER_V2",
+    runs: &[
+        r(v(535, 309, 1), v(570, 148, 8), None), // 535.309.01 … 570.148.08
+        r(v(575, 51, 2), v(620, 70, 6), Some(0x2080123c)), // 575.51.02 … 620.70.06
+    ],
+};
+
+/// `ctrl_cmds:NV2080_CTRL_CMD_GR_GET_SM_ISSUE_THROTTLE_CTRL`
+pub const CTRL_CMDS_NV2080_CTRL_CMD_GR_GET_SM_ISSUE_THROTTLE_CTRL: ValueRuns = ValueRuns {
+    name: "ctrl_cmds:NV2080_CTRL_CMD_GR_GET_SM_ISSUE_THROTTLE_CTRL",
+    runs: &[
+        r(v(535, 309, 1), v(575, 64, 5), None), // 535.309.01 … 575.64.05
+        r(v(580, 65, 6), v(620, 70, 6), Some(0x2080123d)), // 580.65.06 … 620.70.06
     ],
 };
 
@@ -13367,6 +13494,15 @@ pub const CTRL_CMDS_NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_SM_ISSUE_RATE_MODIFI
     runs: &[
         r(v(535, 309, 1), v(570, 148, 8), None), // 535.309.01 … 570.148.08
         r(v(575, 51, 2), v(620, 70, 6), Some(0x20800b03)), // 575.51.02 … 620.70.06
+    ],
+};
+
+/// `ctrl_cmds:NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_SM_ISSUE_THROTTLE_CTRL`
+pub const CTRL_CMDS_NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_SM_ISSUE_THROTTLE_CTRL: ValueRuns = ValueRuns {
+    name: "ctrl_cmds:NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_SM_ISSUE_THROTTLE_CTRL",
+    runs: &[
+        r(v(535, 309, 1), v(575, 64, 5), None), // 535.309.01 … 575.64.05
+        r(v(580, 65, 6), v(620, 70, 6), Some(0x20800b05)), // 580.65.06 … 620.70.06
     ],
 };
 
@@ -32477,7 +32613,11 @@ pub const ALL_STRUCTS: &[&StructRuns] = &[
     &NV2080_CTRL_GR_GET_GPC_MASK_PARAMS,
     &NV2080_CTRL_GR_GET_INFO_V2_PARAMS,
     &NV2080_CTRL_GR_GET_NUM_TPCS_FOR_GPC_PARAMS,
+    &NV2080_CTRL_GR_GET_PPC_MASK_PARAMS,
+    &NV2080_CTRL_GR_GET_ROP_INFO_PARAMS,
     &NV2080_CTRL_GR_GET_SM_ISSUE_RATE_MODIFIER_PARAMS,
+    &NV2080_CTRL_GR_GET_SM_ISSUE_RATE_MODIFIER_V2_PARAMS,
+    &NV2080_CTRL_GR_GET_SM_ISSUE_THROTTLE_CTRL_PARAMS,
     &NV2080_CTRL_GR_GET_TPC_MASK_PARAMS,
     &NV2080_CTRL_GR_GET_ZCULL_INFO_PARAMS,
     &NV2080_CTRL_GR_GET_ZCULL_MASK_PARAMS,
@@ -32510,6 +32650,7 @@ pub const ALL_STRUCTS: &[&StructRuns] = &[
     &NV2080_CTRL_INTERNAL_STATIC_KGR_GET_ROP_INFO_PARAMS,
     &NV2080_CTRL_INTERNAL_STATIC_KGR_GET_SM_ISSUE_RATE_MODIFIER_PARAMS,
     &NV2080_CTRL_INTERNAL_STATIC_KGR_GET_SM_ISSUE_RATE_MODIFIER_V2_PARAMS,
+    &NV2080_CTRL_INTERNAL_STATIC_KGR_GET_SM_ISSUE_THROTTLE_CTRL_PARAMS,
     &NV2080_CTRL_INTERNAL_STATIC_KGR_GET_ZCULL_INFO_PARAMS,
     &NV2080_CTRL_INTERNAL_UVM_REGISTER_ACCESS_CNTR_BUFFER_PARAMS,
     &NV2080_CTRL_INTERNAL_UVM_UNREGISTER_ACCESS_CNTR_BUFFER_PARAMS,
@@ -32930,7 +33071,11 @@ pub const ALL_VALUES: &[&ValueRuns] = &[
     &CTRL_CMDS_NV2080_CTRL_CMD_GR_GET_GPC_MASK,
     &CTRL_CMDS_NV2080_CTRL_CMD_GR_GET_INFO_V2,
     &CTRL_CMDS_NV2080_CTRL_CMD_GR_GET_NUM_TPCS_FOR_GPC,
+    &CTRL_CMDS_NV2080_CTRL_CMD_GR_GET_PPC_MASK,
+    &CTRL_CMDS_NV2080_CTRL_CMD_GR_GET_ROP_INFO,
     &CTRL_CMDS_NV2080_CTRL_CMD_GR_GET_SM_ISSUE_RATE_MODIFIER,
+    &CTRL_CMDS_NV2080_CTRL_CMD_GR_GET_SM_ISSUE_RATE_MODIFIER_V2,
+    &CTRL_CMDS_NV2080_CTRL_CMD_GR_GET_SM_ISSUE_THROTTLE_CTRL,
     &CTRL_CMDS_NV2080_CTRL_CMD_GR_GET_TPC_MASK,
     &CTRL_CMDS_NV2080_CTRL_CMD_GR_GET_ZCULL_INFO,
     &CTRL_CMDS_NV2080_CTRL_CMD_GR_GET_ZCULL_MASK,
@@ -32963,6 +33108,7 @@ pub const ALL_VALUES: &[&ValueRuns] = &[
     &CTRL_CMDS_NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_ROP_INFO,
     &CTRL_CMDS_NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_SM_ISSUE_RATE_MODIFIER,
     &CTRL_CMDS_NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_SM_ISSUE_RATE_MODIFIER_V2,
+    &CTRL_CMDS_NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_SM_ISSUE_THROTTLE_CTRL,
     &CTRL_CMDS_NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_ZCULL_INFO,
     &CTRL_CMDS_NV2080_CTRL_CMD_INTERNAL_UVM_REGISTER_ACCESS_CNTR_BUFFER,
     &CTRL_CMDS_NV2080_CTRL_CMD_INTERNAL_UVM_UNREGISTER_ACCESS_CNTR_BUFFER,

@@ -1311,6 +1311,85 @@ pub fn query_gr_sm_issue_rate_modifier(
     Some(row)
 }
 
+/// ★ ホストの `GR_GET_ROP_INFO`（`kf_abi::grstatic` の終わりの節）。ホストが断れば `None`。
+#[must_use]
+pub fn query_gr_rop_info(host: &mut dyn HostControls) -> Option<kf_abi::grstatic::RopInfo> {
+    use kf_abi::grstatic as g;
+    let mut p = g::rop_info_request()
+        .map_err(|e| eprintln!("kf3: host facts: GR_GET_ROP_INFO: {e:?} — not served"))
+        .ok()?;
+    if let Err(e) = host.control(g::NV2080_CTRL_CMD_GR_GET_ROP_INFO, &mut p) {
+        eprintln!("kf3: host facts: GR_GET_ROP_INFO refused by the host ({e:?}) — not served");
+        return None;
+    }
+    g::decode_rop_info(&p)
+        .map_err(|e| eprintln!("kf3: host facts: GR_GET_ROP_INFO reply: {e:?} — not served"))
+        .ok()
+}
+
+/// ★ ホストの `GR_GET_PPC_MASK` を GPC 0 から順に聞く。ホストの RM は `LITTER_NUM_GPCS` 以上の GPC を
+/// `NV_ERR_INVALID_ARGUMENT` で断る（ogkm-615.78.08: `kernel_graphics.c:3716-3723`）ので、最初に断られた所で
+/// 止める。GPC 0 が断られれば `None`。内部の struct が持てる数より多い GPC をホストが答えれば `None`。
+#[must_use]
+pub fn query_gr_ppc_masks(host: &mut dyn HostControls) -> Option<Vec<u32>> {
+    use kf_abi::grstatic as g;
+    let capacity = g::ppc_mask_capacity()
+        .map_err(|e| eprintln!("kf3: host facts: GR_GET_PPC_MASK: {e:?} — not served"))
+        .ok()?;
+    let mut masks = Vec::new();
+    for gpc in 0..=capacity {
+        let mut p = g::ppc_mask_request(u32::try_from(gpc).ok()?)
+            .map_err(|e| eprintln!("kf3: host facts: GR_GET_PPC_MASK: {e:?} — not served"))
+            .ok()?;
+        match host.control(g::NV2080_CTRL_CMD_GR_GET_PPC_MASK, &mut p) {
+            Ok(()) if gpc == capacity => {
+                eprintln!(
+                    "kf3: host facts: GR_GET_PPC_MASK answers GPC {gpc}, past the {capacity} the \
+                     internal struct holds — not served"
+                );
+                return None;
+            }
+            Ok(()) => masks.push(
+                g::decode_ppc_mask(&p)
+                    .map_err(|e| eprintln!("kf3: host facts: GR_GET_PPC_MASK reply: {e:?} — not served"))
+                    .ok()?,
+            ),
+            Err(e) if gpc == 0 => {
+                eprintln!("kf3: host facts: GR_GET_PPC_MASK refused by the host ({e:?}) — not served");
+                return None;
+            }
+            Err(_) => break,
+        }
+    }
+    Some(masks)
+}
+
+/// ★ ホストの `GR_GET_SM_ISSUE_RATE_MODIFIER_V2` か `GR_GET_SM_ISSUE_THROTTLE_CTRL`（長さ 0 の依頼で、
+/// ホストの cache の列が全部返る）。ホストが断れば `None`。
+#[must_use]
+pub fn query_gr_issue_table(
+    host: &mut dyn HostControls,
+    table: kf_abi::grstatic::IssueTable,
+) -> Option<Vec<(u32, u32)>> {
+    use kf_abi::grstatic::{self as g, IssueTable};
+    let cmd = match table {
+        IssueTable::RateModifierV2 => g::NV2080_CTRL_CMD_GR_GET_SM_ISSUE_RATE_MODIFIER_V2,
+        IssueTable::ThrottleCtrl => g::NV2080_CTRL_CMD_GR_GET_SM_ISSUE_THROTTLE_CTRL,
+    };
+    let mut p = table
+        .request()
+        .map_err(|e| eprintln!("kf3: host facts: {table:?}: {e:?} — not served"))
+        .ok()?;
+    if let Err(e) = host.control(cmd, &mut p) {
+        eprintln!("kf3: host facts: {table:?} refused by the host ({e:?}) — not served");
+        return None;
+    }
+    table
+        .decode(&p)
+        .map_err(|e| eprintln!("kf3: host facts: {table:?} reply: {e:?} — not served"))
+        .ok()
+}
+
 /// `NV2080_CTRL_CMD_GR_GET_ZCULL_INFO` — the unprivileged client control (flags `0x10109`,
 /// `g_subdevice_nvoc.c`), 40 bytes, all `[OUT]`.
 pub const NV2080_CTRL_CMD_GR_GET_ZCULL_INFO: u32 = 0x2080_1206;
@@ -1870,6 +1949,12 @@ pub fn query_host_facts(
     let perf_level_info_v2 = query_perf_level_info_v2(host);
     let gss_replay = query_gss_replay(host);
     let gr_sm_issue_rate_modifier = query_gr_sm_issue_rate_modifier(host);
+    let gr_rop_info = query_gr_rop_info(host);
+    let gr_ppc_masks = query_gr_ppc_masks(host);
+    let gr_sm_issue_rate_modifier_v2 =
+        query_gr_issue_table(host, kf_abi::grstatic::IssueTable::RateModifierV2);
+    let gr_sm_issue_throttle_ctrl =
+        query_gr_issue_table(host, kf_abi::grstatic::IssueTable::ThrottleCtrl);
     let video_caps = kinds
         .as_deref()
         .map(|k| query_video_caps(host, k))
@@ -2018,6 +2103,10 @@ pub fn query_host_facts(
             forwarded_fb_extra,
             gpu_cache_info,
             gr_sm_issue_rate_modifier,
+            gr_rop_info,
+            gr_ppc_masks,
+            gr_sm_issue_rate_modifier_v2,
+            gr_sm_issue_throttle_ctrl,
             forwarded_gpu_info,
             forwarded_fb_info,
             smc_mode,

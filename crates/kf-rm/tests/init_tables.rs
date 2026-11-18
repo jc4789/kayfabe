@@ -477,7 +477,10 @@ fn every_variant_of_the_served_universe_round_trips_through_its_own_control_id()
     // ★ 52 -> 53 (2026-09-26, `V3_FAMILY_PORT_BLACKWELL.md` §4): `0x20800a34`
     // INTERNAL_STATIC_KGR_GET_SM_ISSUE_RATE_MODIFIER, from the host's unprivileged
     // GR_GET_SM_ISSUE_RATE_MODIFIER — libcuda's `cuInit` asks the client control on Blackwell.
-    assert_eq!(WantedTable::ALL.len(), 53, "the served universe's size");
+    // ★ 53 -> 57：`0x20800a2e` ROP_INFO、`0x20800a30` PPC_MASKS、`0x20800b03` SM_ISSUE_RATE_MODIFIER_V2、
+    // `0x20800b05` SM_ISSUE_THROTTLE_CTRL を、ホストの利用者向けの同じ control から答える。ゲストの
+    // 利用者向けの四つは、この cache だけから答える（`kf_abi::grstatic` の終わりの節）。
+    assert_eq!(WantedTable::ALL.len(), 57, "the served universe's size");
     let mut ids = std::collections::BTreeSet::new();
     for w in WantedTable::ALL {
         let id = w.cmd_id();

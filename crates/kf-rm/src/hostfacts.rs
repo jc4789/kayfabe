@@ -118,6 +118,18 @@ pub struct HostFacts {
     /// speed selects) — `None` when the host refused it (the guest's internal control is then
     /// refused as before). Served as `INTERNAL_STATIC_KGR_GET_SM_ISSUE_RATE_MODIFIER`.
     pub gr_sm_issue_rate_modifier: Option<[u8; kf_abi::grstatic::SM_ISSUE_RATE_MODIFIER_BYTES]>,
+    /// ★ ホストの `GR_GET_ROP_INFO`。`None` はホストが断ったこと（ゲストの内部の control も断る）。
+    /// `INTERNAL_STATIC_KGR_GET_ROP_INFO` の engine 0 として答える。
+    pub gr_rop_info: Option<kf_abi::grstatic::RopInfo>,
+    /// ★ ホストの `GR_GET_PPC_MASK`、GPC 0 から順に。`None` はホストが断ったこと。
+    /// `INTERNAL_STATIC_KGR_GET_PPC_MASKS` の engine 0 として答える。
+    pub gr_ppc_masks: Option<Vec<u32>>,
+    /// ★ ホストの `GR_GET_SM_ISSUE_RATE_MODIFIER_V2` の `{index, data}` の列。`None` はホストが断ったこと。
+    /// `INTERNAL_STATIC_KGR_GET_SM_ISSUE_RATE_MODIFIER_V2` の engine 0 として答える。
+    pub gr_sm_issue_rate_modifier_v2: Option<Vec<(u32, u32)>>,
+    /// ★ ホストの `GR_GET_SM_ISSUE_THROTTLE_CTRL` の `{index, data}` の列。`None` はホストが断ったこと。
+    /// `INTERNAL_STATIC_KGR_GET_SM_ISSUE_THROTTLE_CTRL` の engine 0 として答える。
+    pub gr_sm_issue_throttle_ctrl: Option<Vec<(u32, u32)>>,
     /// `GPU_GET_INFO_V2` indices answered from the host's own reply.
     pub forwarded_gpu_info: Vec<(u32, u32)>,
     /// ★ `FB_GET_INFO_V2` indices answered from the host's own reply (bus width, RAM type, FBP
@@ -362,6 +374,34 @@ pub const PROVENANCE: &[(&str, Source)] = &[
         Source::HostControl {
             cmd: 0x2080_1230,
             name: "GR_GET_SM_ISSUE_RATE_MODIFIER (host refusal = None, never a realize failure)",
+        },
+    ),
+    (
+        "gr_rop_info",
+        Source::HostControl {
+            cmd: kf_abi::grstatic::NV2080_CTRL_CMD_GR_GET_ROP_INFO,
+            name: "GR_GET_ROP_INFO (host refusal = None, never a realize failure)",
+        },
+    ),
+    (
+        "gr_ppc_masks",
+        Source::HostControl {
+            cmd: kf_abi::grstatic::NV2080_CTRL_CMD_GR_GET_PPC_MASK,
+            name: "GR_GET_PPC_MASK, GPC 0 upward until the host refuses (host refusal at GPC 0 = None)",
+        },
+    ),
+    (
+        "gr_sm_issue_rate_modifier_v2",
+        Source::HostControl {
+            cmd: kf_abi::grstatic::NV2080_CTRL_CMD_GR_GET_SM_ISSUE_RATE_MODIFIER_V2,
+            name: "GR_GET_SM_ISSUE_RATE_MODIFIER_V2, list size 0 (host refusal = None)",
+        },
+    ),
+    (
+        "gr_sm_issue_throttle_ctrl",
+        Source::HostControl {
+            cmd: kf_abi::grstatic::NV2080_CTRL_CMD_GR_GET_SM_ISSUE_THROTTLE_CTRL,
+            name: "GR_GET_SM_ISSUE_THROTTLE_CTRL, list size 0 (host refusal = None)",
         },
     ),
     (

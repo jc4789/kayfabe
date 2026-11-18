@@ -688,6 +688,22 @@ pub enum WantedTable {
     /// 1405-1408`), but the guest's client control is served ONLY from this cache, and
     /// `[measured GB203]` libcuda's `cuInit` asks it and answers `CUDA_ERROR_NO_DEVICE` without it.
     GrSmIssueRateModifier,
+    /// ★ `NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_ROP_INFO`：engine 0 にホストの利用者向けの
+    /// `GR_GET_ROP_INFO`（`HostFacts::gr_rop_info`）。起動は断っても通るが、ゲストの利用者向けの
+    /// `GR_GET_ROP_INFO` はこの cache だけから答える（ogkm-615.78.08: `kernel_graphics.c:4068`）。
+    GrRopInfo,
+    /// ★ `NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_PPC_MASKS`：engine 0 の `mask[gpc]` にホストの
+    /// `GR_GET_PPC_MASK`（`HostFacts::gr_ppc_masks`）。利用者向けの `GR_GET_PPC_MASK` はこの cache だけから
+    /// 答える（`kernel_graphics.c:3713-3723`）。
+    GrPpcMasks,
+    /// ★ `NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_SM_ISSUE_RATE_MODIFIER_V2`：engine 0 にホストの
+    /// `GR_GET_SM_ISSUE_RATE_MODIFIER_V2` の列（`HostFacts::gr_sm_issue_rate_modifier_v2`）。利用者向けの
+    /// 同じ control はこの cache だけから答える（`kernel_graphics.c:3415`）。
+    GrSmIssueRateModifierV2,
+    /// ★ `NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_SM_ISSUE_THROTTLE_CTRL`：engine 0 にホストの
+    /// `GR_GET_SM_ISSUE_THROTTLE_CTRL` の列（`HostFacts::gr_sm_issue_throttle_ctrl`）。利用者向けの
+    /// 同じ control はこの cache だけから答える（`kernel_graphics.c:3514`）。
+    GrSmIssueThrottleCtrl,
     /// ★ v3-gfx: `NV2080_CTRL_CMD_FB_GET_GPU_CACHE_INFO` — 16 bytes, the host's L2 state words
     /// verbatim (`HostFacts::gpu_cache_info`). `[measured vgfx 2026-09-26]` the GL/Vulkan UMD
     /// aborts device init when it is refused.
@@ -1131,7 +1147,7 @@ impl WantedTable {
     ///
     /// [`WantedTable::cmd_id`] remains the mechanism on the other side — exhaustive over
     /// `Self`, so a new variant does not compile until it has an id.
-    pub const ALL: [WantedTable; 53] = [
+    pub const ALL: [WantedTable; 57] = [
         Self::DeviceInfo,
         Self::IntrKernelTable,
         Self::PciBarInfo,
@@ -1159,6 +1175,10 @@ impl WantedTable {
         Self::GrPdbProperties,
         Self::GrZcullInfo,
         Self::GrSmIssueRateModifier,
+        Self::GrRopInfo,
+        Self::GrPpcMasks,
+        Self::GrSmIssueRateModifierV2,
+        Self::GrSmIssueThrottleCtrl,
         Self::FbGetGpuCacheInfo,
         Self::FifoGetEngineContextProperties,
         Self::GvaspaceServerReservedPdes,
@@ -1245,6 +1265,14 @@ impl WantedTable {
             }
             Self::GrZcullInfo => grstatic::NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_ZCULL_INFO,
             Self::GrSmIssueRateModifier => grstatic::NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_SM_ISSUE_RATE_MODIFIER,
+            Self::GrRopInfo => grstatic::NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_ROP_INFO,
+            Self::GrPpcMasks => grstatic::NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_PPC_MASKS,
+            Self::GrSmIssueRateModifierV2 => {
+                grstatic::NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_SM_ISSUE_RATE_MODIFIER_V2
+            }
+            Self::GrSmIssueThrottleCtrl => {
+                grstatic::NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_SM_ISSUE_THROTTLE_CTRL
+            }
             Self::FbGetGpuCacheInfo => crate::hostquery::NV2080_CTRL_CMD_FB_GET_GPU_CACHE_INFO,
             Self::FifoGetEngineContextProperties => 0x0080_1707,
             Self::GvaspaceServerReservedPdes => {
@@ -1325,6 +1353,19 @@ impl WantedTable {
             Self::GrPdbProperties => grstatic::PDB_PROPERTIES_PARAMS_SIZE,
             Self::GrZcullInfo => grstatic::ZCULL_INFO_PARAMS_SIZE,
             Self::GrSmIssueRateModifier => grstatic::SM_ISSUE_RATE_MODIFIER_PARAMS_SIZE,
+            // ★ bench の形の大きさを表から引く（表に無ければ 0 で、依頼は大きさの確かめで断られる）。
+            Self::GrRopInfo => grstatic::bench_size(
+                &kf_abi::generated::matrix::NV2080_CTRL_INTERNAL_STATIC_KGR_GET_ROP_INFO_PARAMS,
+            ),
+            Self::GrPpcMasks => grstatic::bench_size(
+                &kf_abi::generated::matrix::NV2080_CTRL_INTERNAL_STATIC_KGR_GET_PPC_MASKS_PARAMS,
+            ),
+            Self::GrSmIssueRateModifierV2 => {
+                grstatic::bench_size(grstatic::IssueTable::RateModifierV2.internal_struct())
+            }
+            Self::GrSmIssueThrottleCtrl => {
+                grstatic::bench_size(grstatic::IssueTable::ThrottleCtrl.internal_struct())
+            }
             Self::FbGetGpuCacheInfo => 16,
             Self::FifoGetEngineContextProperties => 12,
             Self::GvaspaceServerReservedPdes | Self::GvaspaceServerReservedPdesClient => {
@@ -1444,6 +1485,14 @@ impl WantedTable {
             Self::GrSmIssueRateModifier => {
                 "NV2080_CTRL_INTERNAL_STATIC_KGR_GET_SM_ISSUE_RATE_MODIFIER_PARAMS"
             }
+            Self::GrRopInfo => {
+                kf_abi::generated::matrix::NV2080_CTRL_INTERNAL_STATIC_KGR_GET_ROP_INFO_PARAMS.name
+            }
+            Self::GrPpcMasks => {
+                kf_abi::generated::matrix::NV2080_CTRL_INTERNAL_STATIC_KGR_GET_PPC_MASKS_PARAMS.name
+            }
+            Self::GrSmIssueRateModifierV2 => grstatic::IssueTable::RateModifierV2.internal_struct().name,
+            Self::GrSmIssueThrottleCtrl => grstatic::IssueTable::ThrottleCtrl.internal_struct().name,
             Self::GssLegacy8159
             | Self::GssLegacy8162
             | Self::CudartWatchdogInfo
@@ -1629,6 +1678,10 @@ fn transcode_reviewed_paths(want: WantedTable) -> Option<&'static [&'static str]
         // 615 で `tpcToPesMap` が 10 → 15 に増え（`[matrix]` 10688 → 10848 バイト）、後ろの欄が動く。
         // 増える側なので、bench の 10 個は名前で写り、残りは 0 になる。
         WantedTable::GrFloorsweepingMasks => Some(&[]),
+        // `[matrix]` engine ごとの `mask[]` が 12 個（〜575.64.05）、16 個（580.65.06〜590.48.01）、
+        // 32 個（595.x）、64 個（610.43.02〜）。GPC ごとの値の意味は同じ。増える側は名前で写り、残りは 0。
+        // 減る側で落ちる GPC に値があれば transcoder が断る（ホストの GPC がゲストの struct に入らない）。
+        WantedTable::GrPpcMasks => Some(&[]),
         // globalSmId[] entries keyed by global SM id; 575 added ugpuId, 580 physicalCpcId and
         // virtualTpcId — carried by name, absent fields dropped/zeroed.
         // 615 で `globalSmId[]` に `virtualDpcId` が入る（`[matrix]` 18 → 20 バイト）。bench の答えに
@@ -2706,6 +2759,35 @@ impl CommandPolicy for InitTablePolicy {
             // ⊘ A host that refused its client control is refused here exactly as before.
             WantedTable::GrSmIssueRateModifier => match &self.host.gr_sm_issue_rate_modifier {
                 Some(row) => grstatic::encode_sm_issue_rate_modifier(row),
+                None => return refuse(),
+            },
+            // ⊘ ホストが断った四つは、ここでも断る。
+            WantedTable::GrRopInfo => match &self.host.gr_rop_info {
+                Some(rop) => match grstatic::encode_rop_info(rop) {
+                    Ok(p) => p,
+                    Err(e) => return refuse_named(req.cmd, &e),
+                },
+                None => return refuse(),
+            },
+            WantedTable::GrPpcMasks => match &self.host.gr_ppc_masks {
+                Some(masks) => match grstatic::encode_ppc_masks(masks) {
+                    Ok(p) => p,
+                    Err(e) => return refuse_named(req.cmd, &e),
+                },
+                None => return refuse(),
+            },
+            WantedTable::GrSmIssueRateModifierV2 => match &self.host.gr_sm_issue_rate_modifier_v2 {
+                Some(list) => match grstatic::IssueTable::RateModifierV2.encode(list) {
+                    Ok(p) => p,
+                    Err(e) => return refuse_named(req.cmd, &e),
+                },
+                None => return refuse(),
+            },
+            WantedTable::GrSmIssueThrottleCtrl => match &self.host.gr_sm_issue_throttle_ctrl {
+                Some(list) => match grstatic::IssueTable::ThrottleCtrl.encode(list) {
+                    Ok(p) => p,
+                    Err(e) => return refuse_named(req.cmd, &e),
+                },
                 None => return refuse(),
             },
             WantedTable::FifoGetEngineContextProperties => {

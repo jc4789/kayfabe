@@ -38,11 +38,10 @@
 //! `SM_ISSUE_RATE_MODIFIER`'s at `:1391`, which *does* normalise `0x56` to `NV_OK`
 //! unconditionally. ⇒ both are survivable, for a reason that is not in either `else if`.
 //!
-//! ⊘ This correction is recorded because getting it wrong costs a boot in the expensive
-//! direction: a reading that called them mandatory would have had this port encode two more
-//! bodies — 320 and 96 bytes of ZCULL geometry and ROP counts — that nothing reads, and it
-//! would have called that necessary. **Two fewer statements about silicon we have not
-//! modelled is the better outcome**, and `SWEEP_TRIAGE` carries them as deliberate refusals.
+//! 起動には要らないが、利用者向けの control が読む：ゲストの CPU-RM は ZCULL・ROP・PPC・SM の issue の
+//! 答えを静的な cache に写し、利用者向けの同じ名前の control をその cache だけから答える。この port は
+//! それらを、ホストの同じ利用者向けの control の答えから engine 0 に置いて答える（ZCULL と SM の issue rate
+//! modifier は下の節、ROP・PPC・V2・THROTTLE はこのファイルの終わりの節）。
 //!
 //! ## ⚠ `CONTEXT_BUFFERS_INFO` is behind a condition this port has not evaluated
 //!
@@ -1110,5 +1109,418 @@ mod sm_issue_rate_tests {
         assert_eq!(p.len(), 72);
         assert_eq!(&p[..9], &row);
         assert!(p[9..].iter().all(|b| *b == 0));
+    }
+}
+
+// ── ホストの利用者向けの control から答える四つ：ROP、PPC、SM の issue rate modifier V2、SM の issue throttle ──
+//
+// ゲストの CPU-RM は四つの内部 control の答えを GR の静的な cache に写し（ogkm-615.78.08:
+// `kernel_graphics.c:1304-1470`）、利用者向けの `GR_GET_PPC_MASK`（:3686-3723）、`GR_GET_ROP_INFO`
+// （:4046-4076）、`GR_GET_SM_ISSUE_RATE_MODIFIER_V2`（:3370-）、`GR_GET_SM_ISSUE_THROTTLE_CTRL`（:3470-）を
+// その cache だけから答える。断ると cache は NULL のままで、利用者向けの四つは `NV_ERR_NOT_SUPPORTED` に
+// なる。ここでは、ホストの同じ利用者向けの control（四つとも NON_PRIVILEGED、`g_subdevice_nvoc.c`）の答えを
+// engine 0 に置く（MIG は使わない）。
+//
+// 形は全部 driver matrix の測った表から引く。ホストへの依頼と内部の答えは bench（580.159.04）の形で書き、
+// ホストの版の形へは `hostabi` の carry が、ゲストの版の形へは `matrix::transcode` が名前で写す。
+
+use crate::generated::matrix as mx;
+use crate::matrix::{LayoutError, Resolved};
+use crate::versions::BENCH_DRIVER;
+
+/// `NV2080_CTRL_CMD_GR_GET_ROP_INFO`（利用者向け、測った値）。
+pub const NV2080_CTRL_CMD_GR_GET_ROP_INFO: u32 =
+    mx::CTRL_CMDS_NV2080_CTRL_CMD_GR_GET_ROP_INFO.everywhere_u32();
+/// `NV2080_CTRL_CMD_GR_GET_PPC_MASK`（利用者向け、測った値）。
+pub const NV2080_CTRL_CMD_GR_GET_PPC_MASK: u32 =
+    mx::CTRL_CMDS_NV2080_CTRL_CMD_GR_GET_PPC_MASK.everywhere_u32();
+/// `NV2080_CTRL_CMD_GR_GET_SM_ISSUE_RATE_MODIFIER_V2`（利用者向け、575.51.02 から。測った値）。
+pub const NV2080_CTRL_CMD_GR_GET_SM_ISSUE_RATE_MODIFIER_V2: u32 =
+    mx::CTRL_CMDS_NV2080_CTRL_CMD_GR_GET_SM_ISSUE_RATE_MODIFIER_V2.where_present_u32();
+/// `NV2080_CTRL_CMD_GR_GET_SM_ISSUE_THROTTLE_CTRL`（利用者向け、580.65.06 から。測った値）。
+pub const NV2080_CTRL_CMD_GR_GET_SM_ISSUE_THROTTLE_CTRL: u32 =
+    mx::CTRL_CMDS_NV2080_CTRL_CMD_GR_GET_SM_ISSUE_THROTTLE_CTRL.where_present_u32();
+/// `NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_ROP_INFO`（測った値）。
+pub const NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_ROP_INFO: u32 =
+    mx::CTRL_CMDS_NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_ROP_INFO.everywhere_u32();
+/// `NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_PPC_MASKS`（測った値）。
+pub const NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_PPC_MASKS: u32 =
+    mx::CTRL_CMDS_NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_PPC_MASKS.everywhere_u32();
+/// `NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_SM_ISSUE_RATE_MODIFIER_V2`（575.51.02 から。測った値）。
+pub const NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_SM_ISSUE_RATE_MODIFIER_V2: u32 =
+    mx::CTRL_CMDS_NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_SM_ISSUE_RATE_MODIFIER_V2
+        .where_present_u32();
+/// `NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_SM_ISSUE_THROTTLE_CTRL`（580.65.06 から。測った値）。
+pub const NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_SM_ISSUE_THROTTLE_CTRL: u32 =
+    mx::CTRL_CMDS_NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_SM_ISSUE_THROTTLE_CTRL
+        .where_present_u32();
+
+/// ホストの答えを読む時、またはゲストへの答えを書く時に断る理由。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostGrError {
+    /// 表に無い形（版、struct、欄）。
+    Layout(LayoutError),
+    /// 欄の幅が `NvU32` でない（表が bitfield か別の幅を測った）。
+    Width {
+        /// 欄の道。
+        path: &'static str,
+    },
+    /// 答えが struct の大きさより短い。
+    Short {
+        /// 要る大きさ。
+        need: usize,
+        /// 受けた大きさ。
+        got: usize,
+    },
+    /// ホストの列の長さが、その版の列の容量を超える。
+    ListTooLong {
+        /// ホストが言った長さ。
+        count: u32,
+        /// 列の容量。
+        capacity: usize,
+    },
+    /// ホストの GPC の数が、内部の struct の GPC の容量を超える。
+    TooManyGpcs {
+        /// ホストが答えた GPC の数。
+        count: usize,
+        /// 内部の struct の容量。
+        capacity: usize,
+    },
+}
+
+impl From<LayoutError> for HostGrError {
+    fn from(e: LayoutError) -> Self {
+        Self::Layout(e)
+    }
+}
+
+fn u32_field(l: &Resolved, path: &'static str) -> Result<core::ops::Range<usize>, HostGrError> {
+    match l.need(path)?.range() {
+        Some(r) if r.len() == 4 => Ok(r),
+        _ => Err(HostGrError::Width { path }),
+    }
+}
+
+fn read32(body: &[u8], r: core::ops::Range<usize>) -> u32 {
+    u32::from_le_bytes([body[r.start], body[r.start + 1], body[r.start + 2], body[r.start + 3]])
+}
+
+fn bench(runs: &'static crate::matrix::StructRuns) -> Result<Resolved, HostGrError> {
+    Ok(Resolved::of(runs, BENCH_DRIVER)?)
+}
+
+fn whole<'a>(l: &Resolved, body: &'a [u8]) -> Result<&'a [u8], HostGrError> {
+    body.get(..l.size()).ok_or(HostGrError::Short {
+        need: l.size(),
+        got: body.len(),
+    })
+}
+
+/// bench の形で、`struct` の大きさ（ゲストの依頼の大きさの確かめに使う）。表に無ければ 0（依頼は断られる）。
+#[must_use]
+pub fn bench_size(runs: &'static crate::matrix::StructRuns) -> usize {
+    bench(runs).map_or(0, |l| l.size())
+}
+
+/// ホストの `GR_GET_ROP_INFO` の三つの値。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RopInfo {
+    /// `ropUnitCount`。
+    pub unit_count: u32,
+    /// `ropOperationsFactor`。
+    pub operations_factor: u32,
+    /// `ropOperationsCount`。
+    pub operations_count: u32,
+}
+
+/// ホストへの `GR_GET_ROP_INFO` の依頼（全部 `[OUT]`、0 で埋める）。
+///
+/// # Errors
+/// 表に無い形。
+pub fn rop_info_request() -> Result<Vec<u8>, HostGrError> {
+    Ok(vec![0; bench(&mx::NV2080_CTRL_GR_GET_ROP_INFO_PARAMS)?.size()])
+}
+
+/// ホストの `GR_GET_ROP_INFO` の答えを読む。
+///
+/// # Errors
+/// 表に無い形、短い答え。
+pub fn decode_rop_info(reply: &[u8]) -> Result<RopInfo, HostGrError> {
+    let l = bench(&mx::NV2080_CTRL_GR_GET_ROP_INFO_PARAMS)?;
+    let b = whole(&l, reply)?;
+    Ok(RopInfo {
+        unit_count: read32(b, u32_field(&l, "ropUnitCount")?),
+        operations_factor: read32(b, u32_field(&l, "ropOperationsFactor")?),
+        operations_count: read32(b, u32_field(&l, "ropOperationsCount")?),
+    })
+}
+
+/// 内部の `KGR_GET_ROP_INFO` の答え：engine 0 にホストの値、ほかの engine は 0。
+///
+/// # Errors
+/// 表に無い形。
+pub fn encode_rop_info(rop: &RopInfo) -> Result<Vec<u8>, HostGrError> {
+    let l = bench(&mx::NV2080_CTRL_INTERNAL_STATIC_KGR_GET_ROP_INFO_PARAMS)?;
+    let mut out = vec![0u8; l.size()];
+    for (path, v) in [
+        ("engineRopInfo[].ropUnitCount", rop.unit_count),
+        ("engineRopInfo[].ropOperationsFactor", rop.operations_factor),
+        ("engineRopInfo[].ropOperationsCount", rop.operations_count),
+    ] {
+        let r = u32_field(&l, path)?;
+        out[r].copy_from_slice(&v.to_le_bytes());
+    }
+    Ok(out)
+}
+
+/// 内部の `KGR_GET_PPC_MASKS` が engine ごとに持てる GPC の数（bench の形の `mask` の要素の数）。
+///
+/// # Errors
+/// 表に無い形。
+pub fn ppc_mask_capacity() -> Result<usize, HostGrError> {
+    let l = bench(&mx::NV2080_CTRL_INTERNAL_STATIC_KGR_GET_PPC_MASKS_PARAMS)?;
+    let path = "enginePpcMasks[].mask";
+    match l.need(path)?.array() {
+        Some((4, n)) => Ok(n),
+        _ => Err(HostGrError::Width { path }),
+    }
+}
+
+/// ホストへの `GR_GET_PPC_MASK` の依頼：`grRouteInfo` は 0（既定の GR）、`gpcId = gpc`。
+///
+/// # Errors
+/// 表に無い形。
+pub fn ppc_mask_request(gpc: u32) -> Result<Vec<u8>, HostGrError> {
+    let l = bench(&mx::NV2080_CTRL_GR_GET_PPC_MASK_PARAMS)?;
+    let mut out = vec![0u8; l.size()];
+    let r = u32_field(&l, "gpcId")?;
+    out[r].copy_from_slice(&gpc.to_le_bytes());
+    Ok(out)
+}
+
+/// ホストの `GR_GET_PPC_MASK` の答えの `ppcMask`。
+///
+/// # Errors
+/// 表に無い形、短い答え。
+pub fn decode_ppc_mask(reply: &[u8]) -> Result<u32, HostGrError> {
+    let l = bench(&mx::NV2080_CTRL_GR_GET_PPC_MASK_PARAMS)?;
+    let b = whole(&l, reply)?;
+    Ok(read32(b, u32_field(&l, "ppcMask")?))
+}
+
+/// 内部の `KGR_GET_PPC_MASKS` の答え：engine 0 の `mask[gpc]` にホストの GPC ごとの値、残りは 0。
+///
+/// # Errors
+/// 表に無い形、容量を超える GPC の数。
+pub fn encode_ppc_masks(masks: &[u32]) -> Result<Vec<u8>, HostGrError> {
+    let l = bench(&mx::NV2080_CTRL_INTERNAL_STATIC_KGR_GET_PPC_MASKS_PARAMS)?;
+    let capacity = ppc_mask_capacity()?;
+    if masks.len() > capacity {
+        return Err(HostGrError::TooManyGpcs {
+            count: masks.len(),
+            capacity,
+        });
+    }
+    let base = l.need("enginePpcMasks[].mask")?.off();
+    let mut out = vec![0u8; l.size()];
+    for (i, m) in masks.iter().enumerate() {
+        out[base + 4 * i..base + 4 * i + 4].copy_from_slice(&m.to_le_bytes());
+    }
+    Ok(out)
+}
+
+/// `SM_ISSUE_RATE_MODIFIER_V2` と `SM_ISSUE_THROTTLE_CTRL` のどちらか。二つは同じ形（長さと
+/// `{index, data}` の列）で、欄の名前だけが違う。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IssueTable {
+    /// `smIssueRateModifierList`。
+    RateModifierV2,
+    /// `smIssueThrottleCtrlList`。
+    ThrottleCtrl,
+}
+
+struct IssuePaths {
+    user: &'static crate::matrix::StructRuns,
+    internal: &'static crate::matrix::StructRuns,
+    size: &'static str,
+    list: &'static str,
+    index: &'static str,
+    data: &'static str,
+    internal_list: &'static str,
+    internal_size: &'static str,
+    internal_index: &'static str,
+    internal_data: &'static str,
+}
+
+impl IssueTable {
+    fn paths(self) -> IssuePaths {
+        match self {
+            Self::RateModifierV2 => IssuePaths {
+                user: &mx::NV2080_CTRL_GR_GET_SM_ISSUE_RATE_MODIFIER_V2_PARAMS,
+                internal: &mx::NV2080_CTRL_INTERNAL_STATIC_KGR_GET_SM_ISSUE_RATE_MODIFIER_V2_PARAMS,
+                size: "smIssueRateModifierListSize",
+                list: "smIssueRateModifierList",
+                index: "smIssueRateModifierList[].index",
+                data: "smIssueRateModifierList[].data",
+                internal_list: "smIssueRateModifierV2[].smIssueRateModifierList",
+                internal_size: "smIssueRateModifierV2[].smIssueRateModifierListSize",
+                internal_index: "smIssueRateModifierV2[].smIssueRateModifierList[].index",
+                internal_data: "smIssueRateModifierV2[].smIssueRateModifierList[].data",
+            },
+            Self::ThrottleCtrl => IssuePaths {
+                user: &mx::NV2080_CTRL_GR_GET_SM_ISSUE_THROTTLE_CTRL_PARAMS,
+                internal: &mx::NV2080_CTRL_INTERNAL_STATIC_KGR_GET_SM_ISSUE_THROTTLE_CTRL_PARAMS,
+                size: "smIssueThrottleCtrlListSize",
+                list: "smIssueThrottleCtrlList",
+                index: "smIssueThrottleCtrlList[].index",
+                data: "smIssueThrottleCtrlList[].data",
+                internal_list: "smIssueThrottleCtrl[].smIssueThrottleCtrlList",
+                internal_size: "smIssueThrottleCtrl[].smIssueThrottleCtrlListSize",
+                internal_index: "smIssueThrottleCtrl[].smIssueThrottleCtrlList[].index",
+                internal_data: "smIssueThrottleCtrl[].smIssueThrottleCtrlList[].data",
+            },
+        }
+    }
+
+    /// 内部の control の struct（版の門と transcode に使う）。
+    #[must_use]
+    pub fn internal_struct(self) -> &'static crate::matrix::StructRuns {
+        self.paths().internal
+    }
+
+    /// ホストへの依頼：長さ 0。ホストの RM は長さ 0 の依頼に cache の列を全部返す
+    /// （ogkm-615.78.08: `kernel_graphics.c:3429-3434`、THROTTLE は :3528-3533）。
+    ///
+    /// # Errors
+    /// 表に無い形。
+    pub fn request(self) -> Result<Vec<u8>, HostGrError> {
+        Ok(vec![0; bench(self.paths().user)?.size()])
+    }
+
+    /// ホストの答えの `{index, data}` の列。
+    ///
+    /// # Errors
+    /// 表に無い形、短い答え、容量を超える長さ。
+    pub fn decode(self, reply: &[u8]) -> Result<Vec<(u32, u32)>, HostGrError> {
+        let p = self.paths();
+        let l = bench(p.user)?;
+        let b = whole(&l, reply)?;
+        let count = read32(b, u32_field(&l, p.size)?);
+        let list = l.need(p.list)?;
+        let (stride, capacity) = list.array().ok_or(HostGrError::Width { path: p.list })?;
+        if count as usize > capacity {
+            return Err(HostGrError::ListTooLong { count, capacity });
+        }
+        let index = u32_field(&l, p.index)?;
+        let data = u32_field(&l, p.data)?;
+        Ok((0..count as usize)
+            .map(|i| {
+                let at = i * stride;
+                (
+                    read32(b, index.start + at..index.end + at),
+                    read32(b, data.start + at..data.end + at),
+                )
+            })
+            .collect())
+    }
+
+    /// 内部の control の答え：engine 0 にホストの列、ほかの engine は長さ 0。
+    ///
+    /// # Errors
+    /// 表に無い形、容量を超える長さ。
+    pub fn encode(self, list: &[(u32, u32)]) -> Result<Vec<u8>, HostGrError> {
+        let p = self.paths();
+        let l = bench(p.internal)?;
+        let (stride, capacity) = l.need(p.internal_list)?.array().ok_or(HostGrError::Width {
+            path: p.internal_list,
+        })?;
+        if list.len() > capacity {
+            return Err(HostGrError::ListTooLong {
+                count: u32::try_from(list.len()).unwrap_or(u32::MAX),
+                capacity,
+            });
+        }
+        let size = u32_field(&l, p.internal_size)?;
+        let index = u32_field(&l, p.internal_index)?;
+        let data = u32_field(&l, p.internal_data)?;
+        let mut out = vec![0u8; l.size()];
+        out[size].copy_from_slice(&u32::try_from(list.len()).unwrap_or(u32::MAX).to_le_bytes());
+        for (i, (ix, d)) in list.iter().enumerate() {
+            let at = i * stride;
+            out[index.start + at..index.end + at].copy_from_slice(&ix.to_le_bytes());
+            out[data.start + at..data.end + at].copy_from_slice(&d.to_le_bytes());
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod host_gr_tests {
+    use super::*;
+
+    /// 615 の CPU-RM が読む engine 0 の欄に、ホストの値が bench の形で入る。
+    #[test]
+    fn the_hosts_rop_counts_are_engine_zero() {
+        let mut reply = rop_info_request().expect("bench");
+        assert_eq!(reply.len(), 12);
+        reply[0..4].copy_from_slice(&24u32.to_le_bytes());
+        reply[4..8].copy_from_slice(&2u32.to_le_bytes());
+        reply[8..12].copy_from_slice(&48u32.to_le_bytes());
+        let rop = decode_rop_info(&reply).expect("decode");
+        assert_eq!(rop, RopInfo { unit_count: 24, operations_factor: 2, operations_count: 48 });
+        let p = encode_rop_info(&rop).expect("encode");
+        assert_eq!(p.len(), 96);
+        assert_eq!(&p[..12], &reply[..]);
+        assert!(p[12..].iter().all(|b| *b == 0));
+    }
+
+    #[test]
+    fn ppc_masks_land_at_their_gpc_and_too_many_gpcs_refuse() {
+        let req = ppc_mask_request(3).expect("bench");
+        assert_eq!(req.len(), 24);
+        assert_eq!(u32::from_le_bytes(req[16..20].try_into().unwrap()), 3);
+        let cap = ppc_mask_capacity().expect("cap");
+        let p = encode_ppc_masks(&[0x3, 0x1, 0x3]).expect("encode");
+        assert_eq!(p.len(), 8 * 4 * cap);
+        assert_eq!(&p[..12], &[3, 0, 0, 0, 1, 0, 0, 0, 3, 0, 0, 0]);
+        assert!(p[12..].iter().all(|b| *b == 0));
+        assert!(matches!(
+            encode_ppc_masks(&vec![1; cap + 1]),
+            Err(HostGrError::TooManyGpcs { .. })
+        ));
+    }
+
+    #[test]
+    fn an_issue_list_round_trips_into_engine_zero_and_a_hostile_length_refuses() {
+        for t in [IssueTable::RateModifierV2, IssueTable::ThrottleCtrl] {
+            let mut reply = t.request().expect("bench");
+            assert_eq!(reply.len(), 2044);
+            reply[0..4].copy_from_slice(&2u32.to_le_bytes());
+            reply[4..8].copy_from_slice(&7u32.to_le_bytes());
+            reply[8..12].copy_from_slice(&0x11u32.to_le_bytes());
+            reply[12..16].copy_from_slice(&9u32.to_le_bytes());
+            reply[16..20].copy_from_slice(&0x22u32.to_le_bytes());
+            let list = t.decode(&reply).expect("decode");
+            assert_eq!(list, vec![(7, 0x11), (9, 0x22)]);
+            let p = t.encode(&list).expect("encode");
+            assert_eq!(p.len(), 16352);
+            assert_eq!(&p[..20], &reply[..20]);
+            assert!(p[20..].iter().all(|b| *b == 0));
+            reply[0..4].copy_from_slice(&256u32.to_le_bytes());
+            assert!(matches!(t.decode(&reply), Err(HostGrError::ListTooLong { .. })));
+        }
+    }
+
+    #[test]
+    fn the_measured_ids_are_the_sdks() {
+        // ogkm-615.78.08: ctrl2080gr.h と ctrl2080internal.h の値。
+        assert_eq!(NV2080_CTRL_CMD_GR_GET_ROP_INFO, 0x2080_1213);
+        assert_eq!(NV2080_CTRL_CMD_GR_GET_PPC_MASK, 0x2080_1233);
+        assert_eq!(NV2080_CTRL_CMD_GR_GET_SM_ISSUE_RATE_MODIFIER_V2, 0x2080_123c);
+        assert_eq!(NV2080_CTRL_CMD_GR_GET_SM_ISSUE_THROTTLE_CTRL, 0x2080_123d);
+        assert_eq!(NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_ROP_INFO, 0x2080_0a2e);
+        assert_eq!(NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_PPC_MASKS, 0x2080_0a30);
+        assert_eq!(NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_SM_ISSUE_RATE_MODIFIER_V2, 0x2080_0b03);
+        assert_eq!(NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_SM_ISSUE_THROTTLE_CTRL, 0x2080_0b05);
     }
 }
