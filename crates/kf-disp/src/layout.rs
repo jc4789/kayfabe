@@ -82,6 +82,7 @@ pub fn for_version(version: &str) -> Option<&'static Layouts> {
     static V580_65_06: OnceLock<Layouts> = OnceLock::new();
     static V590_48_01: OnceLock<Layouts> = OnceLock::new();
     static V595_91_07: OnceLock<Layouts> = OnceLock::new();
+    static V615_78_08: OnceLock<Layouts> = OnceLock::new();
     match version {
         "580.94.02" => Some(
             V580_94_02
@@ -106,6 +107,10 @@ pub fn for_version(version: &str) -> Option<&'static Layouts> {
         "595.91.07" => Some(
             V595_91_07
                 .get_or_init(|| Layouts::parse(include_str!("../data/layouts-595.91.07.tsv"))),
+        ),
+        "615.78.08" => Some(
+            V615_78_08
+                .get_or_init(|| Layouts::parse(include_str!("../data/layouts-615.78.08.tsv"))),
         ),
         _ => None,
     }
@@ -192,7 +197,7 @@ mod tests {
 
     #[test]
     fn every_display_driver_has_exact_wire_layouts() {
-        for version in ["580.65.06", "580.159.04", "590.48.01", "595.91.07"] {
+        for version in ["580.65.06", "580.159.04", "590.48.01", "595.91.07", "615.78.08"] {
             assert!(
                 for_version(version).is_some(),
                 "{version}: wire layouts absent"

@@ -24,12 +24,13 @@ use kf_disp::class::{ClassTable, for_version, get};
 use kf_disp::regs::Regs;
 
 /// Every guest branch kf-disp has a generated class table for.
-const VERSIONS: [&str; 5] = [
+const VERSIONS: [&str; 6] = [
     "580.159.04",
     "580.65.06",
     "580.94.02",
     "590.48.01",
     "595.91.07",
+    "615.78.08",
 ];
 
 const GB203: Die = Die {

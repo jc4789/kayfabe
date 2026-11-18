@@ -709,6 +709,7 @@ mod tests {
             "580.159.04",
             "590.48.01",
             "595.91.07",
+            "615.78.08",
         ] {
             let t = crate::class::for_version(version).unwrap();
             for row in kf_chip::display::ALL {

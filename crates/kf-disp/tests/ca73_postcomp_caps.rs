@@ -24,7 +24,7 @@ fn get(w: u32, (hi, lo): (u8, u8)) -> u32 {
 
 #[test]
 fn every_virtual_tile_has_the_postcomp_pipe_nvkms_asserts() {
-    for ver in ["580.65.06", "580.159.04", "595.91.07"] {
+    for ver in ["580.65.06", "580.159.04", "595.91.07", "615.78.08"] {
         let t = for_version(ver).unwrap();
         let row = &kf_chip::display::BLACKWELL_GB20X;
         let r = Regs::for_ip(ver, row.ip_version).unwrap();

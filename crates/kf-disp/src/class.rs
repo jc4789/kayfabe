@@ -199,6 +199,7 @@ pub fn for_version(version: &str) -> Option<&'static ClassTable> {
     static V580_159_04: OnceLock<ClassTable> = OnceLock::new();
     static V580_65_06: OnceLock<ClassTable> = OnceLock::new();
     static V595_91_07: OnceLock<ClassTable> = OnceLock::new();
+    static V615_78_08: OnceLock<ClassTable> = OnceLock::new();
     static V590_48_01: OnceLock<ClassTable> = OnceLock::new();
     match version {
         "580.94.02" => Some(
@@ -224,6 +225,10 @@ pub fn for_version(version: &str) -> Option<&'static ClassTable> {
         "595.91.07" => Some(
             V595_91_07
                 .get_or_init(|| ClassTable::parse(include_str!("../data/classes-595.91.07.tsv"))),
+        ),
+        "615.78.08" => Some(
+            V615_78_08
+                .get_or_init(|| ClassTable::parse(include_str!("../data/classes-615.78.08.tsv"))),
         ),
         _ => None,
     }

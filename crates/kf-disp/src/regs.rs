@@ -218,6 +218,7 @@ pub fn table_for(version: &str) -> Option<&'static RegTable> {
     static V580_159_04: OnceLock<RegTable> = OnceLock::new();
     static V580_65_06: OnceLock<RegTable> = OnceLock::new();
     static V595_91_07: OnceLock<RegTable> = OnceLock::new();
+    static V615_78_08: OnceLock<RegTable> = OnceLock::new();
     static V590_48_01: OnceLock<RegTable> = OnceLock::new();
     match version {
         "580.94.02" => Some(
@@ -239,6 +240,9 @@ pub fn table_for(version: &str) -> Option<&'static RegTable> {
         ),
         "595.91.07" => Some(
             V595_91_07.get_or_init(|| RegTable::parse(include_str!("../data/regs-595.91.07.tsv"))),
+        ),
+        "615.78.08" => Some(
+            V615_78_08.get_or_init(|| RegTable::parse(include_str!("../data/regs-615.78.08.tsv"))),
         ),
         _ => None,
     }

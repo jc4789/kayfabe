@@ -6,12 +6,13 @@ use kf_disp::color::{self, Experiments, LUT_BYTES};
 use kf_disp::regs::Regs;
 use std::collections::BTreeMap;
 
-const VERSIONS: [&str; 5] = [
+const VERSIONS: [&str; 6] = [
     "580.65.06",
     "580.94.02",
     "580.159.04",
     "590.48.01",
     "595.91.07",
+    "615.78.08",
 ];
 
 fn get(w: u32, (hi, lo): (u8, u8)) -> u32 {

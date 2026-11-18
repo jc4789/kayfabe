@@ -39,6 +39,7 @@ fn declared_csc_stages_report_public_precision_in_every_display_cell() {
         "580.159.04",
         "590.48.01",
         "595.91.07",
+        "615.78.08",
     ] {
         let t = kf_disp::class::for_version(version).unwrap();
         for row in kf_chip::display::ALL {
@@ -85,6 +86,7 @@ fn precision_does_not_advertise_blackwell_function_luts_or_unity_clamping() {
         "580.159.04",
         "590.48.01",
         "595.91.07",
+        "615.78.08",
     ] {
         let t = kf_disp::class::for_version(version).unwrap();
         let row = &kf_chip::display::BLACKWELL_GB20X;

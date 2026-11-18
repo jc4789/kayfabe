@@ -11,12 +11,13 @@
 use kf_disp::class::{ClassTable, for_version};
 use kf_disp::pushbuf::{DecodeError, Format, MethodWrite, decode};
 
-const VERSIONS: [&str; 5] = [
+const VERSIONS: [&str; 6] = [
     "580.159.04",
     "580.65.06",
     "580.94.02",
     "590.48.01",
     "595.91.07",
+    "615.78.08",
 ];
 
 fn table(v: &str) -> &'static ClassTable {
