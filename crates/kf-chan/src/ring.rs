@@ -57,6 +57,12 @@ pub enum Next {
     },
     /// Nothing to do: the cursor has reached the guest's `GP_PUT`.
     Idle,
+    /// ★ `GP_ENTRY1_SYNC == _WAIT`：Host は、前の PB segment を処理し終えてからこの segment を取り出す
+    /// （open-gpu-doc `manuals/ampere/ga100/dev_pbdma.ref.txt:142-147`）。この ring は segment の中身を
+    /// 取り出す時に読むので、それより前に出した仕事の fence が終わるまで項目を取り出さない。fence の完了は
+    /// Host の処理の完了を含み、engine の完了まで待つ分だけ実物より強い。ring は項目を読み戻しておき、
+    /// 次の [`TranslatedRing::next`] で同じ項目を待ちなしで取り出す。
+    Drain,
     /// ★ OWNER_RULINGS §U: a software method on a subchannel bound to one of the channel's own
     /// software objects. Like a split: everything before it must COMPLETE before its action runs,
     /// and nothing after it is fetched into the host ring until the action is done.
@@ -101,11 +107,6 @@ pub enum RingRefusal {
         gp: u32,
         /// Its length.
         len: u64,
-    },
-    /// `GP_ENTRY1_SYNC_WAIT` — not implemented; refused rather than run without its ordering.
-    SyncWait {
-        /// The guest GP index.
-        gp: u32,
     },
     /// ★ P1+P2 inc A (`V3_P1P2_TSPACE.md` §3.7): a control entry that is neither `NOP` nor — on a
     /// family that defines it (Hopper+) — `SET_PB_SEGMENT_EXTENDED_BASE`: `ILLEGAL`, `GP_CRC`,
@@ -161,6 +162,8 @@ pub struct TranslatedRing {
     pending: VecDeque<Piece>,
     pending_retires: Option<u32>,
     entries_fetched: u64,
+    /// ★ SYNC_WAIT の項目のうち、前の仕事を待ち終えたもの（[`Next::Drain`] を返した項目）。
+    sync_passed: Option<u32>,
     /// ★ P1+P2 inc A (§3.7): address bits 56:40 of every later segment, from the guest's last
     /// `SET_PB_SEGMENT_EXTENDED_BASE` control entry (Hopper+ UVM writes one before a channel's
     /// first push, `ogkm-580: kernel-open/nvidia-uvm/uvm_channel.c:2536-2544`). Zero until then.
@@ -197,6 +200,7 @@ impl TranslatedRing {
             pending: VecDeque::new(),
             pending_retires: None,
             entries_fetched: 0,
+            sync_passed: None,
             pb_ext_base: 0,
             ext_base_defined: false,
             census: None,
@@ -401,6 +405,17 @@ impl TranslatedRing {
             let mut raw = [0u8; 8];
             mem.read(at, &mut raw)
                 .map_err(|why| RingRefusal::Read { gp, va: at, why })?;
+            // ★ SYNC_WAIT（GP_ENTRY1 の 31 bit、`clc56f.h` の `NVC56F_GP_ENTRY1_SYNC`）：前の仕事が終わるまで
+            // この項目を取り出さない。読み戻して Drain を返し、待ちが済んだ後に同じ項目を読む。
+            if (u64::from_le_bytes(raw) >> 63) & 1 == 1 {
+                if self.sync_passed != Some(gp) {
+                    self.cursor = gp;
+                    self.entries_fetched -= 1;
+                    self.sync_passed = Some(gp);
+                    return Ok(Next::Drain);
+                }
+                self.sync_passed = None;
+            }
             self.pending_retires = Some(self.cursor);
             let mut e = match gp_entry_classify(u64::from_le_bytes(raw)) {
                 GpEntryKind::Segment(e) => {
@@ -436,9 +451,6 @@ impl TranslatedRing {
                 e.gpu_va |= self.pb_ext_base;
             } else if self.pb_ext_base != 0 {
                 self.st.inca.ext_base_unapplied += 1;
-            }
-            if e.sync_wait {
-                return Err(RingRefusal::SyncWait { gp });
             }
             if e.len_bytes > MAX_SEGMENT_BYTES {
                 return Err(RingRefusal::SegmentTooLong {

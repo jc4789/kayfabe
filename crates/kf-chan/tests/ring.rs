@@ -81,6 +81,7 @@ fn a_split_holds_the_rest_of_its_segment_and_retirement_follows_the_last_piece()
             Next::Submit { retires, .. } => format!("S{retires:?}"),
             Next::Walk { pdb, retires } => format!("W{pdb:x?}{retires:?}"),
             Next::Idle => "I".into(),
+            Next::Drain => "D".into(),
             Next::Bind { .. } => "B".into(),
             Next::Sw { .. } => "X".into(),
         })
@@ -594,6 +595,7 @@ fn a_tmode_ring_hands_out_unbound_work_and_splits() {
             Next::Submit { words, retires } => {
                 shape.push(format!("submit{}:{retires:?}", words.len()))
             }
+            Next::Drain => shape.push("drain".into()),
         }
     }
     assert_eq!(
@@ -790,4 +792,30 @@ fn energy04_gp_34_retires_on_a_kernel_ce_ring_and_is_refused_on_any_other() {
             "class {class:#x}"
         );
     }
+}
+
+/// ★ SYNC_WAIT の項目（RC watchdog の 2 番目の項目、`ogkm-615: kernel_rc_watchdog.c:1525-1530`）は断らず、
+/// 前の仕事の終わりを待つ `Drain` を返し、その後に同じ項目を取り出す。`[measured run3-615]` 以前は
+/// `SyncWait { gp: 1 }` で channel が死んでいた。
+#[test]
+fn a_sync_wait_entry_drains_the_earlier_work_and_then_runs() {
+    let mut mem = Mem::default();
+    seg(&mut mem, 0, PB, &m(4, ce::LAUNCH_DMA, &[0]));
+    mem.words(PB + 0x1000, &m(4, ce::LAUNCH_DMA, &[0]));
+    mem.entry(1, gp_entry(PB + 0x1000, 8).unwrap() | (1 << 63));
+    let mut r = TranslatedRing::new(GPFIFO, 8, 0);
+    let mut shape = Vec::new();
+    loop {
+        let n = r.next(2, &mut mem, is_ce, &W).unwrap();
+        if n == Next::Idle {
+            break;
+        }
+        shape.push(match n {
+            Next::Submit { retires, .. } => format!("S{retires:?}"),
+            Next::Drain => "D".into(),
+            _ => "?".into(),
+        });
+    }
+    assert_eq!(shape, ["SSome(1)", "D", "SSome(2)"]);
+    assert_eq!(r.entries_fetched(), 2);
 }

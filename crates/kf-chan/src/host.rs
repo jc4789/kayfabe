@@ -1216,6 +1216,8 @@ pub struct TranslatedChannel {
     token: u32,
     retire: VecDeque<(u32, u32)>,
     suspended: Option<(u32, Option<u64>, Option<u32>)>,
+    /// ★ SYNC_WAIT（[`Next::Drain`]）：この fence が終わるまで次の GP 項目を取り出さない。
+    drain: Option<u32>,
     stash: Option<Next>,
     walks: u64,
     submissions: u64,
@@ -1353,6 +1355,7 @@ impl TranslatedChannel {
             token,
             retire: VecDeque::new(),
             suspended: None,
+            drain: None,
             stash: None,
             walks: 0,
             submissions: 0,
@@ -1594,6 +1597,7 @@ impl TranslatedChannel {
         if self.host.idle()
             && self.retire.is_empty()
             && self.suspended.is_none()
+            && self.drain.is_none()
             && self.sw.is_none()
         {
             // Nothing of ours is in flight: completions need not ring us. Only the BUSY owner
@@ -1619,6 +1623,12 @@ impl TranslatedChannel {
                     self.author(userd, g)?;
                 }
             }
+        }
+        if let Some(seq) = self.drain {
+            if !reached(done, seq) {
+                return Ok(Pumped::Waiting);
+            }
+            self.drain = None;
         }
         if let Some(sw) = self.sw.as_mut() {
             let call = sw.call;
@@ -1820,6 +1830,41 @@ impl TranslatedChannel {
                                     break Pumped::Waiting;
                                 }
                             }
+                        }
+                    }
+                }
+                Next::Drain => {
+                    // ★ SYNC_WAIT：それより前の全部が COMPLETE してから次の項目を取り出す。
+                    done_edge.mark(self.token); // BEFORE the doorbell — see `completions`
+                    let rel = self.release_for(last_retire);
+                    match self
+                        .host
+                        .fence_releasing(rm, rel)
+                        .map_err(ChanError::Host)?
+                    {
+                        Ok(seq) => {
+                            self.fenced(seq);
+                            let g0 = last_retire.take();
+                            if let Some(g) = g0 {
+                                self.retire.push_back((seq, g));
+                            }
+                            if let Some(p) = self.probe.as_mut() {
+                                p.submitted(
+                                    seq,
+                                    g0,
+                                    self.ring.take_releases(),
+                                    self.ring.take_launches(),
+                                );
+                            }
+                            self.drain = Some(seq);
+                            return Ok(Pumped::Waiting);
+                        }
+                        Err(Busy) => {
+                            if rel.is_some() {
+                                self.gpu_gp_get_releases -= 1;
+                            }
+                            self.stash = Some(Next::Drain);
+                            break Pumped::Waiting;
                         }
                     }
                 }
