@@ -1174,6 +1174,23 @@ pub(crate) static CLASSES_SHARED: &[ClassEntry] = &[
         name: "VOLTA_USERMODE_A",
         origin: Origin::Nvproxy,
     },
+    // ★ `VOLTA_CHANNEL_GPFIFO_A`：ゲストの kernel RM の RC watchdog の channel（hObject
+    // `WATCHDOG_PUSHBUFFER_CHANNEL_ID` = `0x31415900`、`ogkm-615: src/kernel/gpu/rc/kernel_rc_watchdog.c:73`）。
+    // `krcWatchdogInit_IMPL` は GPFIFO の class を Kepler から古い順に回し、chip の class の一覧で
+    // 最初に見つかったものを取る（同 `:729-760`）。Turing から Blackwell の一覧はどれも c36f を持つので、
+    // watchdog はいつも c36f を頼む（AD104 は `ogkm-615: generated/g_gpu_class_list.c:1741-1820` に
+    // c56f・c46f・c36f が並ぶ）。実物の GSP-RM は一覧にある class の channel を受ける。nvproxy の一覧に
+    // 無いのは CUDA の ioctl が頼まないからで、kernel の RM が GSP の RPC で頼むので届く（`Mode2Rpc`）。
+    // params の形は `kf_chip::classes::FAMILIES` の `channel_gpfifo` が `AllocParams::Channel` に決める。
+    // ⊘ kernel GR の channel を生む段（`KF3_KERNEL_GR_CE`）が切れていると、channel の面は golden image の
+    // channel と同じくこれを生まず、続く 2D の object の context の `GPU_PROMOTE_CTX` が `0x56` になる。
+    // watchdog の初めはその status で終わり、`RmInitAdapter` は `NV_ERR_NOT_SUPPORTED` を害の無い終わりと
+    // して読む（`ogkm-615: arch/nvalloc/unix/src/osinit.c:2256-2268`）。
+    ClassEntry {
+        class: 0x0000c36f,
+        name: "VOLTA_CHANNEL_GPFIFO_A",
+        origin: Origin::Mode2Rpc,
+    },
     // ★ v3-display (`docs/design/V3_DISPLAY.md` §4): the display classes below (0xC372, the
     // C57x/C67x/C77x/CA7x display objects and their core/window/window-immediate/cursor channels)
     // are allocated by the guest's KERNEL (NVKMS / KernelDisplay, `RS_FLAGS_ALLOC_PRIVILEGED |
@@ -2698,7 +2715,9 @@ mod tests {
                     + 2 * usize::from(*a >= 580)
                     + usize::from(*a >= 570)
                     + 2 * usize::from(*a >= 580)
-                    + usize::from(*a >= 570),
+                    + usize::from(*a >= 570)
+                    // +1（共有）：RC watchdog の VOLTA_CHANNEL_GPFIFO_A。
+                    + 1,
                 "{label} classes"
             );
             let mut got: Vec<&str> = t
@@ -3367,22 +3386,22 @@ mod tests {
         // core/window/window-immediate/cursor channels). SHARED, so every boundary moves by 18.
         assert_eq!(
             at(550, 54, 4).all_classes().count(),
-            78 + 18 + 1,
+            78 + 18 + 1 + 1,
             "classes at 550"
         );
         assert_eq!(
             at(560, 28, 3).all_classes().count(),
-            86 + 18 + 1,
+            86 + 18 + 1 + 1,
             "classes at 560"
         );
         assert_eq!(
             at(570, 86, 15).all_classes().count(),
-            92 + 18 + 1 + 1 + 1,
+            92 + 18 + 1 + 1 + 1 + 1,
             "classes at 570"
         );
         assert_eq!(
             bench().all_classes().count(),
-            94 + 18 + 1 + 1 + 1 + 3 + 1,
+            94 + 18 + 1 + 1 + 1 + 3 + 1 + 1,
             "classes at 580"
         );
         assert_eq!(bench().all_denied_controls().count(), 10, "denied controls");

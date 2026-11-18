@@ -1032,8 +1032,7 @@ impl ChannelPolicy {
             });
         }
         // ⊘ P5b: a class the boundary refuses is never carried — the object seat refuses it next,
-        // and a twin born for it would be a host channel for an object that does not exist
-        // (`[measured kf3m2]` the RC watchdog's `VOLTA_CHANNEL_GPFIFO_A` is such a class).
+        // and a twin born for it would be a host channel for an object that does not exist.
         if !self
             .abi
             .capabilities()

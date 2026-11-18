@@ -30,8 +30,11 @@ fn pre_535_extension_policies_change_only_by_the_audited_software_constructors()
         ctl(0x5080_0103, "NV5080_CTRL_CMD_DEFERRED_API_V2"),
         ctl(0x5080_0104, "NV5080_CTRL_CMD_DEFERRED_API_INTERNAL"),
     ];
+    // RC watchdog の VOLTA_CHANNEL_GPFIFO_A（共有の行。kernel_rc_watchdog.c:729-760）。
+    const WATCHDOG: &str = "CLASS 0000c36f VOLTA_CHANNEL_GPFIFO_A Mode2Rpc => Listed { name: \"VOLTA_CHANNEL_GPFIFO_A\", origin: Mode2Rpc }\n";
     let mut current = capability_snapshot::existing_policy_snapshot();
     assert_eq!(current.matches(TIMER).count(), 8);
+    assert_eq!(current.matches(WATCHDOG).count(), 8);
     assert_eq!(current.matches(DEFERRED).count(), 2);
     assert_eq!(current.matches(KCALLBACK).count(), 2);
     // Keep the historical fixture immutable. Pin every added decoder row and its
@@ -56,6 +59,7 @@ fn pre_535_extension_policies_change_only_by_the_audited_software_constructors()
     assert_eq!(
         current
             .replace(TIMER, "")
+            .replace(WATCHDOG, "")
             .replace(DEFERRED, "")
             .replace(KCALLBACK, ""),
         include_str!("fixtures/capability_550_610_before_535.txt")
