@@ -172,6 +172,26 @@ pub mod si {
     pub const CONSOLE_MEM_SIZE: u16 = 0x1031;
     /// `U64`（`gmcapi_system_info.h:173`、書き手は `kernel_gsp.c:5138`）。
     pub const SYS_TIMER_OFFSET_NS: u16 = 0x1040;
+    /// 文字列（`ARRAY8`、終わりの NUL を数に含む）。ゲストの `NV_VERSION_STRING`
+    /// （`gmcapi_system_info.h:197`、書き手は `kernel_gsp.c:5200` の `NVKV_SET_STRING8`、
+    /// 書き方は `src/nvidia/inc/libraries/nvkv/nvkv.h:270-284`）。
+    pub const KERNEL_DRIVER_VERSION_STRING: u16 = 0x1101;
+}
+
+/// `GSP_INIT` の system info から、ゲストが言う `KERNEL_DRIVER_VERSION_STRING` の文字（最初の NUL の前まで）。
+/// 鍵が無いか、NVKV として読めないか、`ARRAY8` でなければ `None`。文字はゲストの言い分なので、使う側が確かめる。
+#[must_use]
+pub fn kernel_driver_version(data: &[u8]) -> Option<Vec<u8>> {
+    use crate::nvkv::{NvkvValue, decode, words_of};
+    decode(&words_of(data)).ok()?.into_iter().find_map(|e| {
+        match (e.idx, e.key == si::KERNEL_DRIVER_VERSION_STRING, e.value) {
+            (0, true, NvkvValue::Bytes(b)) => {
+                let end = b.iter().position(|x| *x == 0).unwrap_or(b.len());
+                Some(b[..end].to_vec())
+            }
+            _ => None,
+        }
+    })
 }
 
 /// `NVGMC_ENGINE_TYPE_COUNT`（`src/nvidia/interface/gmcapi/gmcapi_engine_types.h:29-51`）。

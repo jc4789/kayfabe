@@ -249,7 +249,8 @@ pub struct InitTablePolicy {
     /// bench-layout copy of the guest's params, so the version gate does not fire twice.
     in_transcode: bool,
     /// ★★★ **The guest's own `NV_VERSION_STRING`**, latched off `SET_GUEST_SYSTEM_INFO`
-    /// (fn 1) and served back as [`WantedTable::GspGetFeatures`]'s `firmwareVersion`.
+    /// (fn 1) — 615 からは `GSP_INIT` の `KERNEL_DRIVER_VERSION_STRING`（[`CommandPolicy::respond_gmcapi`]）—
+    /// and served back as [`WantedTable::GspGetFeatures`]'s `firmwareVersion`.
     ///
     /// ★ **Why this policy latches it rather than [`crate::guestsysinfo`].** The two are
     /// separate links with no shared state, and adding some would be the larger change;
@@ -1852,6 +1853,19 @@ fn refuse() -> Option<Reply> {
 }
 
 impl CommandPolicy for InitTablePolicy {
+    /// ★ 615 から fn 1 は来ず、ゲストの `NV_VERSION_STRING` は `GSP_INIT` の system info の
+    /// `KERNEL_DRIVER_VERSION_STRING` に入る（ogkm-615.78.08: `kernel_gsp.c:5200`）。fn 1 と同じく、
+    /// 読んで答えない（`None` は断りではなく、`StaticInfoPolicy` が `GSP_INIT` に答える）。確かめも同じで、
+    /// 繰り返せない文字なら latch は `None` になる。
+    fn respond_gmcapi(&mut self, cmd: &kf_gsp::IncomingGmcapi) -> Option<kf_gsp::GmcapiReply> {
+        if cmd.header.id() == kf_abi::gmcapi::CMD_GSP_INIT {
+            self.guest_firmware = kf_abi::gmcapi::kernel_driver_version(&cmd.data)
+                .and_then(|b| String::from_utf8(b).ok())
+                .and_then(|text| kf_abi::gspfeatures::FirmwareVersion::parse(&text).ok());
+        }
+        None
+    }
+
     fn respond(&mut self, cmd: &RpcCommand) -> Option<Reply> {
         // ★★★ The one command this link READS without ANSWERING. `SET_GUEST_SYSTEM_INFO`
         // carries the guest's own `NV_VERSION_STRING` (`ogkm-580: rpc.c:8724-8727`), which

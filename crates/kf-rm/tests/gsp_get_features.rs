@@ -312,3 +312,66 @@ fn the_latch_always_reflects_the_most_recent_handshake() {
         .expect("answered");
     assert_ne!(reply.rpc_result, 0);
 }
+
+/// ★ 615 からは fn 1 が来ず、ゲストの `NV_VERSION_STRING` は `GSP_INIT` の system info の
+/// `KERNEL_DRIVER_VERSION_STRING` に入る。この link はそれを読み、答えない。
+#[test]
+fn a_615_guest_states_its_version_in_gsp_init_and_the_reply_repeats_it() {
+    let v = kf_abi::DriverVersion {
+        major: 615,
+        minor: 78,
+        patch: 8,
+    };
+    let t = table_for(v).expect("615 is served");
+    let mut p = InitTablePolicy::new(ga106::board(), ga106::host(), *t);
+    let gsp_init = |text: &[u8]| {
+        let mut w = kf_abi::nvkv::NvkvWriter::new();
+        w.seq64(0, kf_abi::gmcapi::si::CONSOLE_MEM_SIZE, &[0x10_0000])
+            .string8(0, 0x1100, b"NVRM")
+            .string8(0, kf_abi::gmcapi::si::KERNEL_DRIVER_VERSION_STRING, text);
+        let data: Vec<u8> = w.words().iter().flat_map(|x| x.to_le_bytes()).collect();
+        kf_gsp::IncomingGmcapi {
+            header: kf_abi::gmcapi::GmcapiHeader {
+                command: kf_abi::gmcapi::CMD_GSP_INIT,
+                size: u32::try_from(data.len()).expect("fits"),
+                sequence: 1,
+                status_or_max: 4096,
+            },
+            data,
+            elements: 1,
+        }
+    };
+    let ask = |p: &mut InitTablePolicy| {
+        let w = t.rm_control_wire();
+        let mut payload = vec![0u8; w.params_off + GSP_GET_FEATURES_PARAMS_SIZE];
+        payload[8..12].copy_from_slice(&NV2080_CTRL_CMD_GSP_GET_FEATURES.to_le_bytes());
+        payload[w.params_size_off..w.params_size_off + 4].copy_from_slice(
+            &u32::try_from(GSP_GET_FEATURES_PARAMS_SIZE)
+                .expect("fits")
+                .to_le_bytes(),
+        );
+        let r = p
+            .respond(&RpcCommand {
+                function: RpcFunction::RmControl,
+                code: 0x23,
+                sequence: 73,
+                payload,
+                elements: 1,
+                delivered: Vec::new(),
+            })
+            .expect("answered");
+        (r.rpc_result, r.body.get(w.params_off..w.params_off + GSP_GET_FEATURES_PARAMS_SIZE).map(<[u8]>::to_vec))
+    };
+    assert_ne!(ask(&mut p).0, 0, "GSP_INIT の前は断る");
+    assert!(
+        p.respond_gmcapi(&gsp_init(b"615.78.08")).is_none(),
+        "GSP_INIT には StaticInfoPolicy が答える。この link は読むだけ"
+    );
+    let (status, params) = ask(&mut p);
+    assert_eq!(status, 0);
+    let back = gspfeatures::decode_gsp_get_features(&params.expect("body")).expect("decodes");
+    assert_eq!(back.firmware.as_str(), "615.78.08");
+    // 繰り返せない文字は latch を空にする。
+    assert!(p.respond_gmcapi(&gsp_init(b"615.78\x0108")).is_none());
+    assert_ne!(ask(&mut p).0, 0, "繰り返せない文字の後は断る");
+}
