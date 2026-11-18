@@ -97,25 +97,28 @@ pub enum GspStaticInfoWire {
     Unencoded,
 }
 
-/// Which `GSP_MSG_QUEUE_ELEMENT` shape a driver version speaks.
+/// `GSP_MSG_QUEUE_ELEMENT` の形。位置は全部、測った表
+/// ([`crate::generated::matrix::GSP_MSG_QUEUE_ELEMENT`]) から [`derive_table`] が読む。
 ///
-/// ★ The break is at **610.43.02**, and it is the whole element header, not a field:
-/// 48 bytes with an `elemCount` becomes 16 bytes with MCTP/NVDM transport words. Read at
-/// both endpoints — `ogkm-580: src/nvidia/inc/kernel/gpu/gsp/message_queue_priv.h:43-51`
-/// and `ogkm-610: .../message_queue_priv.h:52-67`. 575/580/590/595 are all on the 48-byte
-/// side; only the 610 boundary itself was read here, and a `>= 610` key is safe under
-/// either reading of the relayed tags because that is the directly-verified one
-/// (`mode2_gsp_port_plan.md` §14.4).
+/// 形は三つある。
+/// - 48 バイトの見出し（535 … 595）：`authTagBuffer@0`、`aadBuffer@16`、`checkSum`、`seqNum`、
+///   `elemCount`、その後に `rpc`（`ogkm-580: src/nvidia/inc/kernel/gpu/gsp/message_queue_priv.h:43-51`）。
+/// - 16 バイトの見出し（610）：`mctpHeader`、`nvdmHeader`、`checkSum`、`seqNum`、その後に `payload`。
+///   `elemCount` は無く、受け手は要素の数を `rpc.length` から出す
+///   （`ogkm-610: message_queue_priv.h:52-67`）。
+/// - 24 バイトの見出し（615 から）：`mctpMagic`、`mctpPayloadSize`、`mctpHeader`、`nvdmHeader`、
+///   `noEncryption.nvdmPayloadSize`、`noEncryption.reserved`、その後に `payload`。`checkSum` と
+///   `seqNum` は無い。要素の数は `mctpPayloadSize` から出し、中身は NVDM の型で RPC か GMCAPI に分かれる
+///   （`ogkm-615.78.08: src/nvidia/inc/kernel/gpu/gsp/message_queue_priv.h:51-121`、
+///   `src/nvidia/src/kernel/gpu/gsp/message_queue_cpu.c:501-543, 678-777`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GspElementWire {
-    /// 48-byte header: `authTagBuffer[16]@0`, `aadBuffer[16]@16`, `checkSum@32`,
-    /// `seqNum@36`, **`elemCount@40`**, `rpc@48`. No transport headers — bytes @0..@31 are
-    /// the Confidential-Compute buffers, which a CC-off guest never reads.
-    Pre610,
-    /// 16-byte header: `mctpHeader@0`, `nvdmHeader@4`, `checkSum@8`, `seqNum@12`, payload
-    /// at 16. **No `elemCount`** — the receiver derives the run length from `rpc.length`,
-    /// and offset 40 is `rpc.sequence`.
-    From610_43_02,
+pub struct GspElementWire {
+    hdr_size: usize,
+    checksum_off: Option<usize>,
+    seqnum_off: Option<usize>,
+    elem_count_off: Option<usize>,
+    transport: Option<GspTransportWords>,
+    framing: Option<GspMctpFraming>,
 }
 
 /// The MCTP/NVDM transport words a 610-era element carries, and the parts of them the
@@ -128,6 +131,10 @@ pub enum GspElementWire {
 /// packet sequence and the NVDM **type** byte are written by the sender and never read, so
 /// no test anywhere may assert that a guest rejects a wrong one — that would assert a
 /// behaviour the driver does not have. Same rule the RPC `signature` already has.
+///
+/// 615 からは受け手が NVDM の型（`31:24`）を読み、RPC（`0x25`）と GMCAPI（`0x26`）に振り分ける
+/// （`ogkm-615.78.08: message_queue_cpu.c:736`、`kernel_gsp.c:1977-1989`）。型ごとの語は
+/// [`GspTransportWords::nvdm_word_of`] が作る。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GspTransportWords {
     /// Byte offset of `mctpHeader`.
@@ -138,47 +145,78 @@ pub struct GspTransportWords {
     pub header_validated_mask: u32,
     /// Byte offset of `nvdmHeader`.
     pub nvdm_off: usize,
-    /// The word a conforming sender writes there.
+    /// RM の RPC を運ぶ要素の `nvdmHeader`（型 `NVDM_TYPE_RM_RPC`）。
     pub nvdm_word: u32,
     /// The bits of it the receiver reads (`MCTP_MSG_HEADER_VENDOR_ID`, `23:8`).
     pub nvdm_validated_mask: u32,
+}
+
+/// `MCTP_MSG_HEADER_NVDM_TYPE` の位置（`31:24`、`ogkm-615.78.08:
+/// src/nvidia/arch/nvalloc/common/inc/mctp_format.h:54`）。
+const NVDM_TYPE_SHIFT: u32 = 24;
+/// `NVDM_TYPE_RM_RPC`（`ogkm-615.78.08: src/nvidia/arch/nvalloc/common/inc/nvdm_format.h:62`）。
+pub const NVDM_TYPE_RM_RPC: u32 = 0x25;
+/// `NVDM_TYPE_GMCAPI`（同 `:63`）。
+pub const NVDM_TYPE_GMCAPI: u32 = 0x26;
+/// `MCTP_MAGIC`、送り手が書く印 `"MCTP"`（`ogkm-615.78.08: message_queue_priv.h:92`）。
+pub const MCTP_MAGIC: u32 = 0x4D43_5450;
+/// `MCTP_MAGIC_SEEN`、受け手が読んだ要素に書き戻す印 `"SEEN"`（同 `:93`、書き戻しは
+/// `message_queue_cpu.c:775`）。
+pub const MCTP_MAGIC_SEEN: u32 = 0x5345_454E;
+
+impl GspTransportWords {
+    /// NVDM の型 `nvdm_type` の要素の `nvdmHeader`。`mctpCreateNvdmHeader(nvdmType)`
+    /// （`ogkm-615.78.08: mctp_format.h:111-121`）と同じ語。
+    #[must_use]
+    pub fn nvdm_word_of(&self, nvdm_type: u32) -> u32 {
+        (self.nvdm_word & !(0xFF << NVDM_TYPE_SHIFT)) | ((nvdm_type & 0xFF) << NVDM_TYPE_SHIFT)
+    }
+
+    /// `nvdmHeader` の語から NVDM の型を取り出す。
+    #[must_use]
+    pub fn nvdm_type_of(word: u32) -> u32 {
+        word >> NVDM_TYPE_SHIFT
+    }
+}
+
+/// 615 からの要素の枠。`mctpMagic` と `mctpPayloadSize` が要素の頭に付き、NVDM の見出しの後に
+/// 中身の大きさが続く（`ogkm-615.78.08: message_queue_priv.h:90-121`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GspMctpFraming {
+    /// `mctpMagic` の位置。
+    pub magic_off: usize,
+    /// `mctpPayloadSize` の位置。値は要素の見出しと中身を合わせた長さで、受け手はここから要素の数を
+    /// 出す（`message_queue_cpu.c:502, 512, 681-696`）。
+    pub payload_size_off: usize,
+    /// `noEncryption.nvdmPayloadSize` の位置。値は中身（RPC か GMCAPI）の長さ（`:541`）。
+    pub nvdm_payload_size_off: usize,
+    /// `noEncryption.reserved` の位置。送り手は 0 を書く（`:542`）。
+    pub nvdm_reserved_off: usize,
 }
 
 impl GspElementWire {
     /// `queueElementHdrSize` with Confidential Compute **off**.
     #[must_use]
     pub fn hdr_size(self) -> usize {
-        match self {
-            GspElementWire::Pre610 => 48,
-            GspElementWire::From610_43_02 => 16,
-        }
+        self.hdr_size
     }
 
-    /// Byte offset of `checkSum`.
+    /// `checkSum` の位置。615 からは無い。
     #[must_use]
-    pub fn checksum_off(self) -> usize {
-        match self {
-            GspElementWire::Pre610 => 32,
-            GspElementWire::From610_43_02 => 8,
-        }
+    pub fn checksum_off(self) -> Option<usize> {
+        self.checksum_off
     }
 
-    /// Byte offset of `seqNum`.
+    /// `seqNum` の位置。615 からは無い。
     #[must_use]
-    pub fn seqnum_off(self) -> usize {
-        match self {
-            GspElementWire::Pre610 => 36,
-            GspElementWire::From610_43_02 => 12,
-        }
+    pub fn seqnum_off(self) -> Option<usize> {
+        self.seqnum_off
     }
 
     /// Byte offset of `elemCount`, on the versions that have one.
     #[must_use]
     pub fn elem_count_off(self) -> Option<usize> {
-        match self {
-            GspElementWire::Pre610 => Some(40),
-            GspElementWire::From610_43_02 => None,
-        }
+        self.elem_count_off
     }
 
     /// The transport words, on the versions that carry them.
@@ -191,68 +229,174 @@ impl GspElementWire {
     /// REF_NUM(NVDM_TYPE 31:24, 0x25)` = `0x2510_DE7E`
     /// (`ogkm-610: src/nvidia/arch/nvalloc/common/inc/mctp_format.h:39-58, 79-95, 108-120`,
     /// `.../nvdm_format.h:61`, emitted at
-    /// `ogkm-610: message_queue_cpu.c:505-512`).
+    /// `ogkm-610: message_queue_cpu.c:505-512`; 615 でも同じ語を同じ呼び出しで作る、
+    /// `ogkm-615.78.08: mctp_format.h:40-60, 81-121`、`message_queue_cpu.c:503-510`）。
     #[must_use]
     pub fn transport(self) -> Option<GspTransportWords> {
-        match self {
-            GspElementWire::Pre610 => None,
-            GspElementWire::From610_43_02 => Some(GspTransportWords {
-                header_off: 0,
-                header_word: 0xC000_0001,
-                header_validated_mask: 0x0000_000F,
-                nvdm_off: 4,
-                nvdm_word: 0x2510_DE7E,
-                nvdm_validated_mask: 0x00FF_FF00,
-            }),
-        }
+        self.transport
+    }
+
+    /// 615 からの枠（`mctpMagic` と大きさの欄）。それより前の版は `None`。
+    #[must_use]
+    pub fn framing(self) -> Option<GspMctpFraming> {
+        self.framing
     }
 }
 
-/// Which `MESSAGE_QUEUE_INIT_ARGUMENTS` shape a driver version publishes.
-///
-/// ★ The plan presented *"the guest declares its own queue geometry"* as the high-leverage
-/// design choice. **That is 610 only.** At 580 the struct has exactly four fields and the
-/// geometry is compile-time (`ogkm-580: src/nvidia/inc/kernel/gpu/gsp/gsp_init_args.h:29-34`,
-/// populated at `ogkm-580: kernel_gsp.c:4486-4489`; the constants are
-/// `ogkm-580: message_queue_priv.h:91-104`). So on the bench there is nothing to read and
-/// the table below is what supplies it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GspInitArgsWire {
-    /// Four fields: `sharedMemPhysAddr, pageTableEntryCount, cmdQueueOffset,
-    /// statQueueOffset`. Identical to nouveau's r570 form. No geometry is negotiated.
-    FourField,
-    /// Nine: the four above plus `queueElementHdrSize, queueElementSizeMin,
-    /// queueElementSizeMax, queueHeaderAlign, queueElementAlign`
-    /// (`ogkm-610: gsp_init_args.h:32-45`).
-    ///
-    /// ⚠ Because `MESSAGE_QUEUE_INIT_ARGUMENTS` is the **first** member of
-    /// `GSP_ARGUMENTS_CACHED` and grows here, **every subsequent offset in that struct
-    /// differs between the two tags**. Nothing reads them today; the first person who
-    /// needs one must not transcribe a 610 offset for a 580 guest.
-    NineField,
+/// The words the transport fields hold, at the measured offsets `header_off` and `nvdm_off`.
+fn transport_words(header_off: usize, nvdm_off: usize) -> GspTransportWords {
+    GspTransportWords {
+        header_off,
+        header_word: 0xC000_0001,
+        header_validated_mask: 0x0000_000F,
+        nvdm_off,
+        nvdm_word: 0x2510_DE7E,
+        nvdm_validated_mask: 0x00FF_FF00,
+    }
 }
+
+/// `MESSAGE_QUEUE_INIT_ARGUMENTS` の一つの欄：`GSP_ARGUMENTS_CACHED`（RMARGS の領域の頭）からの
+/// 位置と幅。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InitArgField {
+    /// RMARGS の頭からの位置。
+    pub off: usize,
+    /// 幅（バイト）。
+    pub bytes: usize,
+}
+
+impl InitArgField {
+    /// 欄の終わり。
+    #[must_use]
+    pub fn end(self) -> usize {
+        self.off + self.bytes
+    }
+}
+
+/// `MESSAGE_QUEUE_INIT_ARGUMENTS` の欄の位置。全部、測った表の
+/// `GSP_ARGUMENTS_CACHED.messageQueueInitArguments.*` から [`derive_table`] が読み、位置は RMARGS の
+/// 頭からの値で持つ。
+///
+/// 形は三つある。535 … 590 は四つの欄（`ogkm-580: src/nvidia/inc/kernel/gpu/gsp/gsp_init_args.h:29-34`）、
+/// 595 … 610 はその四つに要素の形の五つを足し、幅は `NvLength`（`ogkm-610: gsp_init_args.h:32-45`）、
+/// 615 からは頭に `flags` が付き、要素の形の欄は `NvU32` になり、`pageTableEntryCount` は後ろへ移る。
+/// しかも `GSP_ARGUMENTS_CACHED` の頭に `magic`・`size`・`flags` が付くので、この構造体そのものが
+/// RMARGS の +16 に移る（`ogkm-615.78.08: src/nvidia/inc/kernel/gpu/gsp/gsp_init_args.h:33-73`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GspInitArgsWire {
+    /// `sharedMemPhysAddr`。
+    pub shared_mem_pa: InitArgField,
+    /// `pageTableEntryCount`。
+    pub pte_count: InitArgField,
+    /// `cmdQueueOffset` — 領域の中の位置。
+    pub cmd_queue_off: InitArgField,
+    /// `statQueueOffset` — 領域の中の位置。
+    pub stat_queue_off: InitArgField,
+    /// `flags`。615 から。
+    pub flags: Option<InitArgField>,
+    /// `queueElementHdrSize`。595 から。
+    pub element_hdr_size: Option<InitArgField>,
+}
+
+/// `MESSAGE_QUEUE_INIT_FLAG_ENCRYPTION`（`ogkm-615.78.08: gsp_init_args.h:35`）。立っていれば
+/// 要素は暗号化の形（`withEncryption`）で、この GSP はその形を話さない。
+pub const MESSAGE_QUEUE_INIT_FLAG_ENCRYPTION: u64 = 0x01;
 
 impl GspInitArgsWire {
-    /// Bytes of `MESSAGE_QUEUE_INIT_ARGUMENTS` that must be readable for the fields this
-    /// port consumes. `NvLength` is `size_t`, so there are 4 pad bytes after the `u32`
-    /// at +8 and the first four fields end at 32.
+    /// 読む欄が全部入る長さ。
     #[must_use]
     pub fn min_size(self) -> usize {
-        match self {
-            GspInitArgsWire::FourField => 32,
-            GspInitArgsWire::NineField => 40,
-        }
+        [
+            Some(self.shared_mem_pa),
+            Some(self.pte_count),
+            Some(self.cmd_queue_off),
+            Some(self.stat_queue_off),
+            self.flags,
+            self.element_hdr_size,
+        ]
+        .into_iter()
+        .flatten()
+        .map(InitArgField::end)
+        .max()
+        .unwrap_or(0)
     }
+}
 
-    /// Offset of `queueElementHdrSize`, on the versions that declare it — the **capability**
-    /// that lets the element header size be derived rather than keyed, where it exists.
-    #[must_use]
-    pub fn element_hdr_size_off(self) -> Option<usize> {
-        match self {
-            GspInitArgsWire::FourField => None,
-            GspInitArgsWire::NineField => Some(32),
-        }
-    }
+/// `msgq` の版の印：見出しの `off` から `bytes` バイトを読んだ値が `value` でなければ、受け手は
+/// `-9` で断る。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MsgqVersionWire {
+    /// 見出しの中の位置。
+    pub off: usize,
+    /// 幅。
+    pub bytes: usize,
+    /// 要る値。
+    pub value: u32,
+}
+
+/// 読み書きの位置がどこにあるか。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MsgqPointerWire {
+    /// ≤ 610：送り手の `writePtr` は自分の見出しに、受け手の `readPtr` は `rxHdrOff` の先の 4 バイトに
+    /// あり、`MSGQ_FLAGS_SWAP_RX` で両者が相手の領域を使う。位置は `msgCount` で割った余り
+    /// （`ogkm-610: src/nvidia/inc/libraries/msgq/msgq_priv.h:48-65`）。
+    InBackingStore {
+        /// `writePtr` の見出しの中の位置。
+        write_ptr_off: usize,
+        /// `flags` の位置。
+        flags_off: usize,
+        /// `rxHdrOff` の位置。
+        rx_hdr_off_off: usize,
+        /// `msgqRxHeader.readPtr` の、受け手の見出しの中の位置。
+        read_ptr_off: usize,
+        /// `sizeof(msgqRxHeader)`。
+        rx_header_bytes: usize,
+        /// `MSGQ_FLAGS_SWAP_RX`。
+        swap_rx_flag: u32,
+    },
+    /// 615 から：位置は GPU の register にある、増え続ける数。区画は `ptr % msgCount`。満杯は
+    /// `writePtr - readPtr == msgCount`、空は等しいとき（`ogkm-615.78.08:
+    /// src/nvidia/inc/libraries/msgq/msgq_priv.h:55-63`）。
+    Registers,
+}
+
+/// `msgqTxHeader` の形と `msgq` の定数。全部、測った表（`MSGQTXHEADER`、`MSGQRXHEADER`、
+/// `gsp_msgq_consts:*`）から [`derive_table`] が読む。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MsgqWire {
+    /// `sizeof(msgqTxHeader)`。
+    pub header_bytes: usize,
+    /// `size` の位置。
+    pub size_off: usize,
+    /// `msgSize` の位置。
+    pub msg_size_off: usize,
+    /// `msgCount` の位置。
+    pub msg_count_off: usize,
+    /// `entryOff` の位置。
+    pub entry_off_off: usize,
+    /// 版の印。
+    pub version: MsgqVersionWire,
+    /// 位置の置き場所。
+    pub pointers: MsgqPointerWire,
+    /// `MSGQ_MSG_SIZE_MIN`。
+    pub msg_size_min: u32,
+}
+
+/// GSP の起動の約束。
+///
+/// ⊘ 版の数でなく、要素の枠から決める（[`derive_table`]）：NVDM の型で RPC と GMCAPI を振り分ける
+/// 枠（[`GspElementWire::framing`]）が無い列では GMCAPI は運べない。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GspBootWire {
+    /// ≤ 610：GSP は列をつないだ後に `GSP_INIT_DONE` の事象を送り、CPU-RM は fn 72・73・65 を RPC で
+    /// 送る。
+    InitDoneEvent,
+    /// 615 から：CPU-RM は状態の列をつないだ後に GMCAPI の `GSP_INIT`（系の情報を NVKV で）を送り、
+    /// 返事の NVKV の静的な情報を待つ。`GSP_INIT_DONE`、fn 72・73・65 は送らない。終わりは GMCAPI の
+    /// `GSP_SUSPEND`（fn 47 の代わり）、再開の知らせは GMCAPI の `GSP_RESUME_DONE`
+    /// （`ogkm-615.78.08: src/nvidia/src/kernel/gpu/gsp/arch/turing/kernel_gsp_tu102.c:461-475`、
+    /// `kernel_gsp.c:5314-5361, 5868-5895, 7104-7158`）。
+    Gmcapi,
 }
 
 /// One driver version's ABI table.
@@ -270,6 +414,10 @@ pub struct DriverAbiTable {
     map_dma: MapDmaWire,
     gsp_element: GspElementWire,
     gsp_init_args: GspInitArgsWire,
+    /// `msgqTxHeader` の形と位置の置き場所 ([`MsgqWire`])。
+    msgq: MsgqWire,
+    /// 起動の約束 ([`GspBootWire`])。
+    gsp_boot: GspBootWire,
     /// Which `GspStaticConfigInfo` shape this driver version reads back out of a
     /// `GET_GSP_STATIC_INFO` reply ([`crate::gspstaticinfo`]).
     ///
@@ -515,6 +663,12 @@ pub fn pre_fn1_surface_differs(a: &DriverAbiTable, b: &DriverAbiTable) -> Option
     if a.gsp_init_args_wire() != b.gsp_init_args_wire() {
         return Some("MESSAGE_QUEUE_INIT_ARGUMENTS");
     }
+    if a.msgq_wire() != b.msgq_wire() {
+        return Some("msgqTxHeader");
+    }
+    if a.gsp_boot_wire() != b.gsp_boot_wire() {
+        return Some("the GSP boot handshake");
+    }
     if a.gsp_element_size_max() != b.gsp_element_size_max() {
         return Some("GSP_MSG_QUEUE_ELEMENT_SIZE_MAX");
     }
@@ -611,6 +765,188 @@ fn off(
         .ok_or(no_encoding(what, r.version))
 }
 
+/// 列の要素の形を、測った配置から組み立てる。`elemCount` があれば 48 バイトの形、`mctpMagic` が
+/// あれば 615 からの形、どちらも無く `mctpHeader` があれば 610 の形。それ以外は名前で断る。
+fn derive_element(
+    el: &crate::matrix::Resolved,
+    v: DriverVersion,
+) -> Result<GspElementWire, AbiError> {
+    let at = |path: &'static str| el.maybe(path).map(|f| f.off());
+    if el.maybe("elemCount").is_some() {
+        return Ok(GspElementWire {
+            hdr_size: off(el, "rpc", "GSP_MSG_QUEUE_ELEMENT.rpc")?,
+            checksum_off: Some(off(el, "checkSum", "GSP_MSG_QUEUE_ELEMENT.checkSum")?),
+            seqnum_off: Some(off(el, "seqNum", "GSP_MSG_QUEUE_ELEMENT.seqNum")?),
+            elem_count_off: Some(off(el, "elemCount", "GSP_MSG_QUEUE_ELEMENT.elemCount")?),
+            transport: None,
+            framing: None,
+        });
+    }
+    if el.maybe("mctpMagic").is_some() {
+        // 暗号化しない形の中身の位置が見出しの大きさ。表の定数
+        // `GSP_MSG_QUEUE_ELEMENT_SIZE_NO_ENCRYPTION`（`message_queue_priv.h:127-128`）と一致しなければ
+        // 測り違いとして断る。
+        let hdr_size = off(
+            el,
+            "<anon>.noEncryption.payload",
+            "GSP_MSG_QUEUE_ELEMENT.noEncryption.payload",
+        )?;
+        let declared = crate::generated::matrix::GSP_MSGQ_CONSTS_GSP_MSG_QUEUE_ELEMENT_SIZE_NO_ENCRYPTION
+            .at(v)
+            .ok()
+            .flatten();
+        if declared != Some(hdr_size as u64) {
+            return Err(no_encoding("GSP_MSG_QUEUE_ELEMENT_SIZE_NO_ENCRYPTION", v));
+        }
+        return Ok(GspElementWire {
+            hdr_size,
+            checksum_off: None,
+            seqnum_off: None,
+            elem_count_off: None,
+            transport: Some(transport_words(
+                off(el, "mctpHeader", "GSP_MSG_QUEUE_ELEMENT.mctpHeader")?,
+                off(el, "nvdmHeader", "GSP_MSG_QUEUE_ELEMENT.nvdmHeader")?,
+            )),
+            framing: Some(GspMctpFraming {
+                magic_off: off(el, "mctpMagic", "GSP_MSG_QUEUE_ELEMENT.mctpMagic")?,
+                payload_size_off: off(
+                    el,
+                    "mctpPayloadSize",
+                    "GSP_MSG_QUEUE_ELEMENT.mctpPayloadSize",
+                )?,
+                nvdm_payload_size_off: off(
+                    el,
+                    "<anon>.noEncryption.nvdmPayloadSize",
+                    "GSP_MSG_QUEUE_ELEMENT.noEncryption.nvdmPayloadSize",
+                )?,
+                nvdm_reserved_off: off(
+                    el,
+                    "<anon>.noEncryption.reserved",
+                    "GSP_MSG_QUEUE_ELEMENT.noEncryption.reserved",
+                )?,
+            }),
+        });
+    }
+    match (
+        at("mctpHeader"),
+        at("nvdmHeader"),
+        at("checkSum"),
+        at("seqNum"),
+        at("payload"),
+    ) {
+        (Some(h), Some(n), Some(c), Some(s), Some(p)) => Ok(GspElementWire {
+            hdr_size: p,
+            checksum_off: Some(c),
+            seqnum_off: Some(s),
+            elem_count_off: None,
+            transport: Some(transport_words(h, n)),
+            framing: None,
+        }),
+        _ => Err(no_encoding("GSP_MSG_QUEUE_ELEMENT", v)),
+    }
+}
+
+/// `MESSAGE_QUEUE_INIT_ARGUMENTS` の欄を `GSP_ARGUMENTS_CACHED` の中の位置と幅で読む。
+fn derive_init_args(
+    ga: &crate::matrix::Resolved,
+    v: DriverVersion,
+) -> Result<GspInitArgsWire, AbiError> {
+    let field = |path: &'static str| -> Option<InitArgField> {
+        let f = ga.maybe(path)?;
+        Some(InitArgField {
+            off: f.off(),
+            bytes: f.bytes()?,
+        })
+    };
+    let need = |path: &'static str| {
+        field(path).ok_or(no_encoding("GSP_ARGUMENTS_CACHED.messageQueueInitArguments", v))
+    };
+    let wire = GspInitArgsWire {
+        shared_mem_pa: need("messageQueueInitArguments.sharedMemPhysAddr")?,
+        pte_count: need("messageQueueInitArguments.pageTableEntryCount")?,
+        cmd_queue_off: need("messageQueueInitArguments.cmdQueueOffset")?,
+        stat_queue_off: need("messageQueueInitArguments.statQueueOffset")?,
+        flags: field("messageQueueInitArguments.flags"),
+        element_hdr_size: field("messageQueueInitArguments.queueElementHdrSize"),
+    };
+    // 読む欄の幅は 4 か 8。それ以外の幅は読み方を持たないので断る。
+    let widths_ok = [
+        Some(wire.shared_mem_pa),
+        Some(wire.pte_count),
+        Some(wire.cmd_queue_off),
+        Some(wire.stat_queue_off),
+        wire.flags,
+        wire.element_hdr_size,
+    ]
+    .into_iter()
+    .flatten()
+    .all(|f| f.bytes == 4 || f.bytes == 8);
+    if !widths_ok {
+        return Err(no_encoding("MESSAGE_QUEUE_INIT_ARGUMENTS", v));
+    }
+    Ok(wire)
+}
+
+/// `msgqTxHeader`・`msgqRxHeader`・`gsp_msgq_consts:*` から [`MsgqWire`] を組み立てる。
+fn derive_msgq(v: DriverVersion) -> Result<MsgqWire, AbiError> {
+    use crate::generated::matrix as m;
+    let tx = measured(&m::MSGQTXHEADER, v)?;
+    let rx = crate::matrix::Resolved::of(&m::MSGQRXHEADER, v).ok();
+    let konst = |runs: &'static crate::matrix::ValueRuns| runs.at_u32(v).ok().flatten();
+    let version = match (
+        konst(&m::GSP_MSGQ_CONSTS_MSGQ_VERSION),
+        konst(&m::GSP_MSGQ_CONSTS_MSGQ_VERSION_MAJOR),
+    ) {
+        (Some(value), None) => {
+            let f = tx.maybe("version").ok_or(no_encoding("msgqTxHeader.version", v))?;
+            MsgqVersionWire {
+                off: f.off(),
+                bytes: f.bytes().ok_or(no_encoding("msgqTxHeader.version", v))?,
+                value,
+            }
+        }
+        // 2.0 から受け手が見るのは大きい方の版だけ（`ogkm-615.78.08: msgq.c:254-257`）。
+        (None, Some(value)) => {
+            let f = tx
+                .maybe("versionMajor")
+                .ok_or(no_encoding("msgqTxHeader.versionMajor", v))?;
+            MsgqVersionWire {
+                off: f.off(),
+                bytes: f.bytes().ok_or(no_encoding("msgqTxHeader.versionMajor", v))?,
+                value,
+            }
+        }
+        _ => return Err(no_encoding("gsp_msgq_consts:MSGQ_VERSION", v)),
+    };
+    let pointers = match (
+        tx.maybe("writePtr"),
+        rx.as_ref().and_then(|r| r.maybe("readPtr")),
+        konst(&m::GSP_MSGQ_CONSTS_MSGQ_FLAGS_SWAP_RX),
+    ) {
+        (Some(w), Some(r), Some(swap_rx_flag)) => MsgqPointerWire::InBackingStore {
+            write_ptr_off: w.off(),
+            flags_off: off(&tx, "flags", "msgqTxHeader.flags")?,
+            rx_hdr_off_off: off(&tx, "rxHdrOff", "msgqTxHeader.rxHdrOff")?,
+            read_ptr_off: r.off(),
+            rx_header_bytes: rx.as_ref().map_or(0, crate::matrix::Resolved::size),
+            swap_rx_flag,
+        },
+        (None, None, None) => MsgqPointerWire::Registers,
+        _ => return Err(no_encoding("msgqTxHeader.writePtr", v)),
+    };
+    Ok(MsgqWire {
+        header_bytes: tx.size(),
+        size_off: off(&tx, "size", "msgqTxHeader.size")?,
+        msg_size_off: off(&tx, "msgSize", "msgqTxHeader.msgSize")?,
+        msg_count_off: off(&tx, "msgCount", "msgqTxHeader.msgCount")?,
+        entry_off_off: off(&tx, "entryOff", "msgqTxHeader.entryOff")?,
+        version,
+        pointers,
+        msg_size_min: konst(&m::GSP_MSGQ_CONSTS_MSGQ_MSG_SIZE_MIN)
+            .ok_or(no_encoding("gsp_msgq_consts:MSGQ_MSG_SIZE_MIN", v))?,
+    })
+}
+
 /// Assemble one measured version's table. Every field below is either READ from the
 /// matrix or DERIVED from what was read by a rule stated at the field; nothing is typed.
 fn derive_table(v: DriverVersion) -> Result<DriverAbiTable, AbiError> {
@@ -639,59 +975,23 @@ fn derive_table(v: DriverVersion) -> Result<DriverAbiTable, AbiError> {
         _ => return Err(no_encoding("NVOS46_PARAMETERS", v)),
     };
 
-    // The GSP queue element: 48-byte (elemCount) or 16-byte MCTP/NVDM, each checked field by
-    // field against the measured layout; a third shape (615.71.09's encryption union) is
-    // refused by name.
+    // 列の要素：三つの形を、どの欄が測られているかで見分け、位置は全部測った値を使う。
     let el = measured(&m::GSP_MSG_QUEUE_ELEMENT, v)?;
-    let gsp_element = if el.maybe("elemCount").is_some() {
-        let pre = GspElementWire::Pre610;
-        let ok = off(&el, "checkSum", "GSP_MSG_QUEUE_ELEMENT.checkSum")? == pre.checksum_off()
-            && off(&el, "seqNum", "GSP_MSG_QUEUE_ELEMENT.seqNum")? == pre.seqnum_off()
-            && Some(off(&el, "elemCount", "GSP_MSG_QUEUE_ELEMENT.elemCount")?)
-                == pre.elem_count_off()
-            && off(&el, "rpc", "GSP_MSG_QUEUE_ELEMENT.rpc")? == pre.hdr_size();
-        if !ok {
-            return Err(no_encoding("GSP_MSG_QUEUE_ELEMENT", v));
-        }
-        pre
-    } else {
-        let new = GspElementWire::From610_43_02;
-        let t = new
-            .transport()
-            .ok_or(no_encoding("GSP_MSG_QUEUE_ELEMENT", v))?;
-        let ok = el.maybe("mctpHeader").map(|f| f.off()) == Some(t.header_off)
-            && el.maybe("nvdmHeader").map(|f| f.off()) == Some(t.nvdm_off)
-            && el.maybe("checkSum").map(|f| f.off()) == Some(new.checksum_off())
-            && el.maybe("seqNum").map(|f| f.off()) == Some(new.seqnum_off())
-            && el.maybe("payload").map(|f| f.off()) == Some(new.hdr_size());
-        if !ok {
-            return Err(no_encoding("GSP_MSG_QUEUE_ELEMENT", v));
-        }
-        new
-    };
+    let gsp_element = derive_element(&el, v)?;
 
-    // MESSAGE_QUEUE_INIT_ARGUMENTS: the four fields every version shares sit at 0/8/16/24
-    // (checked); the geometry fields exist only where the struct declares them.
-    let qa = measured(&m::MESSAGE_QUEUE_INIT_ARGUMENTS, v)?;
-    for (path, want) in [
-        ("sharedMemPhysAddr", 0usize),
-        ("pageTableEntryCount", 8),
-        ("cmdQueueOffset", 16),
-        ("statQueueOffset", 24),
-    ] {
-        if off(&qa, path, "MESSAGE_QUEUE_INIT_ARGUMENTS")? != want {
-            return Err(no_encoding("MESSAGE_QUEUE_INIT_ARGUMENTS", v));
-        }
-    }
-    let gsp_init_args = match qa.maybe("queueElementHdrSize") {
-        None => GspInitArgsWire::FourField,
-        Some(f) if f.off() == 32 => GspInitArgsWire::NineField,
-        Some(_) => {
-            return Err(no_encoding(
-                "MESSAGE_QUEUE_INIT_ARGUMENTS.queueElementHdrSize",
-                v,
-            ));
-        }
+    // MESSAGE_QUEUE_INIT_ARGUMENTS：`GSP_ARGUMENTS_CACHED` の中の位置で読む。615 からはこの構造体が
+    // RMARGS の +16 にある。
+    let ga = measured(&m::GSP_ARGUMENTS_CACHED, v)?;
+    let gsp_init_args = derive_init_args(&ga, v)?;
+
+    // msgq の見出しと定数。
+    let msgq = derive_msgq(v)?;
+
+    // 起動の約束は要素の枠で決まる（[`GspBootWire`] の注を見よ）。
+    let gsp_boot = if gsp_element.framing().is_some() {
+        GspBootWire::Gmcapi
+    } else {
+        GspBootWire::InitDoneEvent
     };
 
     // GspStaticConfigInfo: the hand encoder (`crate::gspstaticinfo`) was pinned against
@@ -767,6 +1067,8 @@ fn derive_table(v: DriverVersion) -> Result<DriverAbiTable, AbiError> {
         map_dma,
         gsp_element,
         gsp_init_args,
+        msgq,
+        gsp_boot,
         gsp_static_info,
         caps: caps_row.caps,
         vbios: VbiosWire::Tu102Bit,
@@ -818,6 +1120,18 @@ impl DriverAbiTable {
         self.gsp_init_args
     }
 
+    /// 命令の列と状態の列の見出しの形と、読み書きの位置の置き場所。
+    #[must_use]
+    pub fn msgq_wire(&self) -> MsgqWire {
+        self.msgq
+    }
+
+    /// 起動の最後の手順：`GSP_INIT_DONE` の event か、GMCAPI の `GSP_INIT` への返事か。
+    #[must_use]
+    pub fn gsp_boot_wire(&self) -> GspBootWire {
+        self.gsp_boot
+    }
+
     /// Which `GspStaticConfigInfo` shape this version reads a fn-65 reply as.
     #[must_use]
     pub fn gsp_static_info_wire(&self) -> GspStaticInfoWire {
@@ -827,6 +1141,9 @@ impl DriverAbiTable {
     /// `GSP_MSG_QUEUE_ELEMENT_SIZE_MIN` — `RM_PAGE_SIZE`, the granularity a run is
     /// counted and copied in (`ogkm-580: message_queue_priv.h:91`,
     /// `ogkm-610: message_queue_priv.h:112`). A *driver* page size, not the host's.
+    ///
+    /// 615 でも同じ（`ogkm-615.78.08: message_queue_cpu.c:85-86` が `SizeMin` に 4096、
+    /// `SizeMax` に 65536 を入れる）。
     ///
     /// Identical at both vendored tags; carried here rather than in a logic crate because
     /// it is a driver constant, and declared per-version so the day it moves it is a data
@@ -2487,18 +2804,12 @@ mod tests {
         );
     }
 
-    /// A measured layout nobody encodes is refused by name: 615.71.09's GSP queue element
-    /// (an encryption union after `mctpMagic`/`mctpPayloadSize`) is neither shape.
+    /// 測った版は全部、表に組める。615 の要素の形（`mctpMagic` の枠）も読み方を持つので、
+    /// 測った版で `NoEncoding` が出れば、それは表の読み方の抜けである。
     #[test]
-    fn a_measured_layout_with_no_encoding_is_refused_by_name() {
-        match at(615, 71, 9) {
-            Err(AbiError::NoEncoding { what, .. }) => {
-                assert!(what.starts_with("GSP_MSG_QUEUE_ELEMENT"), "{what}")
-            }
-            other => panic!(
-                "615.71.09 must be refused by its element shape, got {:?}",
-                other.map(|t| t.version)
-            ),
+    fn every_measured_version_has_a_table() {
+        for v in crate::generated::matrix::MEASURED {
+            assert!(table_for(*v).is_ok(), "{v:?}: {:?}", table_for(*v).err());
         }
     }
 

@@ -1086,7 +1086,7 @@ fn every_generated_struct_is_covered_by_an_oracle_assertion() {
 #[test]
 fn the_gsp_element_wire_boundary_is_610_not_570() {
     use kf_abi::DriverVersion;
-    use kf_abi::versions::{BENCH_DRIVER, GspElementWire, GspInitArgsWire, table_for};
+    use kf_abi::versions::{BENCH_DRIVER, table_for};
 
     let at = |major, minor, patch| {
         table_for(DriverVersion {
@@ -1097,47 +1097,53 @@ fn the_gsp_element_wire_boundary_is_610_not_570() {
         .expect("in range")
     };
 
-    // ⊘⊘ CORRECTED 2026-09-26 (`V3_DRIVER_MATRIX.md` §4): every version below is now a MEASURED
-    // tag (the table no longer answers 550.54.04, 609.255.255 or 999.0.0 at all — they were never
-    // measured), and the measurement overturned one claim this test carried: **595.84 already
-    // declares the nine-field `MESSAGE_QUEUE_INIT_ARGUMENTS`** while keeping the 48-byte element.
-    // The hand table had keyed 595 as four-field, which silently skipped the header-size
-    // cross-check the nine-field form exists for.
-    for (major, minor, patch, init) in [
-        (550u16, 54u16, 14u16, GspInitArgsWire::FourField),
-        (575, 64, 5, GspInitArgsWire::FourField),
-        (580, 65, 6, GspInitArgsWire::FourField),
+    // 595.84 は 48 バイトの要素のまま、九つの欄の `MESSAGE_QUEUE_INIT_ARGUMENTS` を持つ
+    // （`V3_DRIVER_MATRIX.md` §4 の測り）。
+    for (major, minor, patch, declares_hdr) in [
+        (550u16, 54u16, 14u16, false),
+        (575, 64, 5, false),
+        (580, 65, 6, false),
         (
             BENCH_DRIVER.major,
             BENCH_DRIVER.minor,
             BENCH_DRIVER.patch,
-            GspInitArgsWire::FourField,
+            false,
         ),
-        (590, 48, 1, GspInitArgsWire::FourField),
-        (595, 84, 0, GspInitArgsWire::NineField),
+        (590, 48, 1, false),
+        (595, 84, 0, true),
     ] {
+        let t = at(major, minor, patch);
+        let el = t.gsp_element_wire();
         assert_eq!(
-            at(major, minor, patch).gsp_element_wire(),
-            GspElementWire::Pre610,
+            (el.hdr_size(), el.checksum_off(), el.seqnum_off()),
+            (48, Some(32), Some(36)),
             "{major}.{minor}.{patch} is on the 48-byte side",
         );
+        assert_eq!(el.elem_count_off(), Some(40));
+        assert_eq!(el.transport(), None, "580 carries no MCTP: ogkm-580 has no mctp_format.h");
+        assert_eq!(el.framing(), None);
         assert_eq!(
-            at(major, minor, patch).gsp_init_args_wire(),
-            init,
+            t.gsp_init_args_wire().element_hdr_size.is_some(),
+            declares_hdr,
             "{major}.{minor}.{patch} init args"
         );
     }
 
     for (major, minor, patch) in [(610u16, 43u16, 2u16), (610, 57, 4)] {
+        let el = at(major, minor, patch).gsp_element_wire();
         assert_eq!(
-            at(major, minor, patch).gsp_element_wire(),
-            GspElementWire::From610_43_02,
+            (el.hdr_size(), el.checksum_off(), el.seqnum_off()),
+            (16, Some(8), Some(12)),
             "{major}.{minor}.{patch} is on the 16-byte MCTP side",
         );
         assert_eq!(
-            at(major, minor, patch).gsp_init_args_wire(),
-            GspInitArgsWire::NineField,
+            el.elem_count_off(),
+            None,
+            "at 610 offset 40 is rpc.sequence, so writing a count there corrupts the \
+             transaction id",
         );
+        assert_eq!(el.framing(), None);
+        assert!(at(major, minor, patch).gsp_init_args_wire().element_hdr_size.is_some());
     }
     // Unmeasured versions are refused, never extrapolated from the nearest tag.
     for (major, minor, patch) in [(609u16, 255u16, 255u16), (610, 43, 1), (999, 0, 0)] {
@@ -1152,32 +1158,6 @@ fn the_gsp_element_wire_boundary_is_610_not_570() {
         );
     }
 
-    // The offsets each side implies, so a mis-typed table entry is caught here and not by
-    // a guest that reads its checksum out of the wrong word.
-    let old = GspElementWire::Pre610;
-    assert_eq!(
-        (old.hdr_size(), old.checksum_off(), old.seqnum_off()),
-        (48, 32, 36)
-    );
-    assert_eq!(old.elem_count_off(), Some(40));
-    assert_eq!(
-        old.transport(),
-        None,
-        "580 carries no MCTP: ogkm-580 has no mctp_format.h"
-    );
-
-    let new = GspElementWire::From610_43_02;
-    assert_eq!(
-        (new.hdr_size(), new.checksum_off(), new.seqnum_off()),
-        (16, 8, 12)
-    );
-    assert_eq!(
-        new.elem_count_off(),
-        None,
-        "at 610 offset 40 is rpc.sequence, so writing a count there corrupts the \
-         transaction id",
-    );
-
     // Below the floor stays a refusal — the GSP key must not have introduced a fallback.
     assert!(
         table_for(DriverVersion {
@@ -1188,6 +1168,96 @@ fn the_gsp_element_wire_boundary_is_610_not_570() {
         .is_err(),
         "MISS = FAULT, still",
     );
+}
+
+/// 615 からの GSP の列の形が、測った表から組み立てられること。
+///
+/// 要素は `ogkm-615.78.08: src/nvidia/inc/kernel/gpu/gsp/message_queue_priv.h:90-128`、
+/// 初期化の引数は `.../gsp_init_args.h:33-73`、列の見出しは
+/// `src/nvidia/inc/libraries/msgq/msgq_priv.h:31-120`。620.70.06 は表の測りだけで、原文は無い。
+#[test]
+fn the_615_queue_wire_is_derived_from_the_measured_layouts() {
+    use kf_abi::DriverVersion;
+    use kf_abi::versions::{
+        GspBootWire, InitArgField, MsgqPointerWire, MsgqVersionWire, table_for,
+    };
+
+    let f = |off, bytes| InitArgField { off, bytes };
+    for (major, minor, patch) in [(615u16, 78u16, 8u16), (620, 70, 6)] {
+        let t = table_for(DriverVersion {
+            major,
+            minor,
+            patch,
+        })
+        .unwrap_or_else(|e| panic!("{major}.{minor}.{patch}: {e:?}"));
+
+        let el = t.gsp_element_wire();
+        assert_eq!(
+            (el.hdr_size(), el.checksum_off(), el.seqnum_off(), el.elem_count_off()),
+            (24, None, None, None),
+            "{major}.{minor}.{patch}: 24 バイトの見出しで、checkSum と seqNum は無い",
+        );
+        let fr = el.framing().expect("615 からは mctpMagic が付く");
+        assert_eq!(
+            (
+                fr.magic_off,
+                fr.payload_size_off,
+                fr.nvdm_payload_size_off,
+                fr.nvdm_reserved_off
+            ),
+            (0, 4, 16, 20)
+        );
+        let tw = el.transport().expect("MCTP の語");
+        assert_eq!((tw.header_off, tw.nvdm_off), (8, 12));
+        assert_eq!(tw.nvdm_word_of(0x26), 0x2610_DE7E, "GMCAPI の nvdmHeader");
+
+        let ia = t.gsp_init_args_wire();
+        assert_eq!(ia.flags, Some(f(16, 8)));
+        assert_eq!(ia.shared_mem_pa, f(24, 8));
+        assert_eq!(ia.cmd_queue_off, f(32, 8));
+        assert_eq!(ia.stat_queue_off, f(40, 8));
+        assert_eq!(ia.element_hdr_size, Some(f(48, 4)));
+        assert_eq!(ia.pte_count, f(68, 4));
+
+        let q = t.msgq_wire();
+        assert_eq!(q.header_bytes, 32);
+        assert_eq!(
+            (q.size_off, q.msg_size_off, q.msg_count_off, q.entry_off_off),
+            (4, 8, 12, 16)
+        );
+        assert_eq!(
+            q.version,
+            MsgqVersionWire {
+                off: 0,
+                bytes: 2,
+                value: 2
+            }
+        );
+        assert_eq!(q.pointers, MsgqPointerWire::Registers);
+        assert_eq!(q.msg_size_min, 16);
+        assert_eq!(t.gsp_boot_wire(), GspBootWire::Gmcapi);
+    }
+
+    // 610 の列は見出しの中に位置を持ち、起動の終わりは INIT_DONE。
+    let t = table_for(DriverVersion {
+        major: 610,
+        minor: 57,
+        patch: 4,
+    })
+    .expect("supported");
+    assert!(matches!(
+        t.msgq_wire().pointers,
+        MsgqPointerWire::InBackingStore {
+            write_ptr_off: 16,
+            flags_off: 20,
+            rx_hdr_off_off: 24,
+            read_ptr_off: 0,
+            swap_rx_flag: 1,
+            ..
+        }
+    ));
+    assert_eq!(t.msgq_wire().version.value, 0);
+    assert_eq!(t.gsp_boot_wire(), GspBootWire::InitDoneEvent);
 }
 
 /// ★★ **B6 — the 610 transport words are the driver's own, assembled from its bit fields.**
@@ -1207,11 +1277,15 @@ fn the_gsp_element_wire_boundary_is_610_not_570() {
 /// `.../nvdm_format.h:61`, used at `ogkm-610: message_queue_cpu.c:505-512`).
 #[test]
 fn the_610_transport_words_are_assembled_from_the_drivers_own_bit_fields() {
-    use kf_abi::versions::GspElementWire;
-
-    let t = GspElementWire::From610_43_02
-        .transport()
-        .expect("610 carries transport words");
+    let t = kf_abi::versions::table_for(kf_abi::DriverVersion {
+        major: 610,
+        minor: 43,
+        patch: 2,
+    })
+    .expect("supported")
+    .gsp_element_wire()
+    .transport()
+    .expect("610 carries transport words");
     assert_eq!((t.header_off, t.nvdm_off), (0, 4));
 
     // Assembled from the bit fields, then compared — so the constant and its derivation
@@ -1263,15 +1337,15 @@ fn the_610_transport_words_are_assembled_from_the_drivers_own_bit_fields() {
 /// plan's §1.3 treats as negotiated — and on the bench they do not exist.
 #[test]
 fn the_bench_driver_declares_no_queue_geometry_and_the_table_supplies_it() {
-    use kf_abi::versions::{BENCH_DRIVER, GspInitArgsWire, table_for};
+    use kf_abi::versions::{BENCH_DRIVER, InitArgField, table_for};
 
     let bench = table_for(BENCH_DRIVER).expect("the bench driver is supported");
-    assert_eq!(bench.gsp_init_args_wire(), GspInitArgsWire::FourField);
     assert_eq!(
-        bench.gsp_init_args_wire().element_hdr_size_off(),
+        bench.gsp_init_args_wire().element_hdr_size,
         None,
         "★ nothing to read: on the bench the element header size is the version key's",
     );
+    assert_eq!(bench.gsp_init_args_wire().flags, None);
     assert_eq!(bench.gsp_init_args_wire().min_size(), 32);
     // …and the fallback is complete, so the absence costs nothing.
     assert_eq!(bench.gsp_element_wire().hdr_size(), 48);
@@ -1289,8 +1363,10 @@ fn the_bench_driver_declares_no_queue_geometry_and_the_table_supplies_it() {
         patch: 2,
     })
     .expect("supported");
-    assert_eq!(new.gsp_init_args_wire(), GspInitArgsWire::NineField);
-    assert_eq!(new.gsp_init_args_wire().element_hdr_size_off(), Some(32));
+    assert_eq!(
+        new.gsp_init_args_wire().element_hdr_size,
+        Some(InitArgField { off: 32, bytes: 8 })
+    );
     assert_eq!(
         new.gsp_init_args_wire().min_size(),
         40,
