@@ -501,6 +501,15 @@ fn every_control_this_port_serves_is_exercised_by_the_replay() {
         // (`HostFacts::gr_sm_issue_rate_modifier`), engine 0 only; `[measured GB203]` libcuda's
         // `cuInit` needs the guest's client control served from it.
         WantedTable::GrSmIssueRateModifier,
+        // ⚠ `0x20800a2e` ROP_INFO、`0x20800a30` PPC_MASKS、`0x20800b03` SM_ISSUE_RATE_MODIFIER_V2、
+        // `0x20800b05` SM_ISSUE_THROTTLE_CTRL：同じ GR の静的な問いの続きで、`cap1b` の閉じの外。
+        // ★ ホストの利用者向けの答え（`HostFacts::gr_rop_info` ほか）を engine 0 に置く。答えは
+        // `kf-rm/tests/carried_controls.rs::the_four_host_gr_tables_reach_a_615_guest_at_its_own_layout`
+        // と `kf_abi::grstatic::host_gr_tests` が押さえる。
+        WantedTable::GrRopInfo,
+        WantedTable::GrPpcMasks,
+        WantedTable::GrSmIssueRateModifierV2,
+        WantedTable::GrSmIssueThrottleCtrl,
         // ⚠ v3-gfx: `0x20801315` FB_GET_GPU_CACHE_INFO — asked by the GL/Vulkan UMD, a process
         // `cap1b` (nvidia-smi) never ran. ★ Covered by the host's own reply at realize
         // (`HostFacts::gpu_cache_info`), served verbatim.
@@ -719,10 +728,11 @@ fn every_control_this_port_serves_is_exercised_by_the_replay() {
     // static-info sibling past the closure limit): 33 of 52 (63.5 %).
     // ⊘ 52 -> 53 and 33 -> 34 at the v3-mapfix merge (`0x20801702` MC_SERVICE_INTERRUPTS, a
     // runtime waiter's call that no cold-boot capture contains): 34 of 53 (64.2 %).
-    assert_eq!(universe.len(), 53, "non-vacuity: the universe is not empty");
+    // ⊘ 53 -> 57 と 34 -> 38：GR の静的な問いの四つ（ROP、PPC、V2、THROTTLE）。38 of 57（66.7 %）。
+    assert_eq!(universe.len(), 57, "non-vacuity: the universe is not empty");
     assert_eq!(
         outside_the_closure_limit.len(),
-        34,
+        38,
         "non-vacuity in the other direction: the exception set is SMALL, and every entry \
          costs reply-plane coverage"
     );
