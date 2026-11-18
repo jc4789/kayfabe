@@ -140,51 +140,7 @@ pub const FUNCTIONS: kf_gsp::FunctionCodes = kf_gsp::FunctionCodes {
 pub fn bench_abi() -> kf_gsp::GspAbi {
     let table = kf_abi::versions::table_for(kf_abi::versions::BENCH_DRIVER)
         .expect("the bench driver has a wire table");
-    let wire = table.gsp_element_wire();
-    let transport = match wire.transport() {
-        None => kf_gsp::TransportHdr::None,
-        Some(t) => kf_gsp::TransportHdr::Mctp {
-            header_off: t.header_off,
-            header_word: t.header_word,
-            nvdm_off: t.nvdm_off,
-            nvdm_word: t.nvdm_word,
-        },
-    };
-    let init = table.gsp_init_args_wire();
-    kf_gsp::GspAbi {
-        msgq: kf_gsp::MsgqAbi {
-            // `MSGQ_VERSION = 0`, `MSGQ_MSG_SIZE_MIN = 16`, `MSGQ_FLAGS_SWAP_RX = 1`
-            // (`ogkm-580: src/common/shared/msgq/inc/msgq/msgq_priv.h:37-38` + `msgq.h:30-39`);
-            // `RM_PAGE_SIZE = 4096` (`ogkm-580: rm_page_size.h:38`) — the DRIVER's page
-            // size, not the host's.
-            version: 0,
-            msg_size_min: 16,
-            swap_rx_flag: 1,
-            region_page_size: 4096,
-        },
-        element: kf_gsp::ElementLayout::new(
-            wire.hdr_size(),
-            wire.checksum_off(),
-            wire.seqnum_off(),
-            wire.elem_count_off(),
-            transport,
-        )
-        .expect("the version table describes a real element"),
-        rpc: kf_gsp::RpcAbi {
-            header_version: 0x0300_0000,
-            codes: FUNCTIONS,
-        },
-        element_size_max: table.gsp_element_size_max(),
-        init_args: kf_gsp::InitArgsLayout {
-            shared_mem_pa_off: 0,
-            pte_count_off: 8,
-            cmd_queue_off_off: 16,
-            stat_queue_off_off: 24,
-            min_size: init.min_size(),
-            element_hdr_size_off: init.element_hdr_size_off(),
-        },
-        driver: *table,
-    }
+    kf_gsp::GspAbi::assemble(table, FUNCTIONS).expect("the version table describes a real element")
 }
 
 // ⊘ `served_policy()` (the whole guest-facing CommandPolicy chain) is `kf_rm::served_policy`,

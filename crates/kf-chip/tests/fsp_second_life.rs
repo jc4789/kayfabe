@@ -27,8 +27,8 @@
 //! and `seq_last=Some(1)` publish says it did.
 use kf_arch::gsp::{BootPhase, GspModel};
 use kf_gsp::{
-    ElementLayout, FunctionCodes, GspAbi, GspFsm, GuestRam, InitArgsLayout, MsgqAbi, OutgoingRpc,
-    RamRefused, RpcAbi, Transition, TransportHdr, TxHeader, encode_message,
+    FunctionCodes, GspAbi, GspFsm, GuestRam, OutgoingRpc, RamRefused, Transition, TxHeader,
+    encode_message,
 };
 use std::collections::BTreeMap;
 
@@ -137,72 +137,35 @@ fn abi() -> GspAbi {
         patch: 6,
     })
     .expect("580.65.06 is a served driver");
-    let wire = table.gsp_element_wire();
-    let transport = match wire.transport() {
-        None => TransportHdr::None,
-        Some(t) => TransportHdr::Mctp {
-            header_off: t.header_off,
-            header_word: t.header_word,
-            nvdm_off: t.nvdm_off,
-            nvdm_word: t.nvdm_word,
+    GspAbi::assemble(
+        table,
+        FunctionCodes {
+            set_guest_system_info: 1,
+            set_guest_system_info_ext: 64,
+            free: 10,
+            dup_object: 21,
+            unloading_guest_driver: 47,
+            get_gsp_static_info: 65,
+            init_gsp_trace_crash_buffer: 228,
+            continuation_record: 71,
+            gsp_set_system_info: 72,
+            set_registry: 73,
+            ecc_notifier_write_ack: 202,
+            update_bar_pde: 70,
+            gsp_rm_control: 76,
+            gsp_rm_alloc: 103,
+            gsp_init_done: 0x1001,
+            post_event: 0x1002,
+            rc_triggered: 0x1003,
+            set_page_directory:
+                kf_abi::generated::matrix::RPC_FUNCTIONS_NV_VGPU_MSG_FUNCTION_SET_PAGE_DIRECTORY
+                    .everywhere_u32(),
+            unset_page_directory:
+                kf_abi::generated::matrix::RPC_FUNCTIONS_NV_VGPU_MSG_FUNCTION_UNSET_PAGE_DIRECTORY
+                    .everywhere_u32(),
         },
-    };
-    let element = ElementLayout::new(
-        wire.hdr_size(),
-        wire.checksum_off(),
-        wire.seqnum_off(),
-        wire.elem_count_off(),
-        transport,
     )
-    .expect("element layout");
-    let init = table.gsp_init_args_wire();
-    GspAbi {
-        msgq: MsgqAbi {
-            version: 0,
-            msg_size_min: 4096,
-            swap_rx_flag: 1,
-            region_page_size: 4096,
-        },
-        element,
-        rpc: RpcAbi {
-            header_version: 0x0300_0000,
-            codes: FunctionCodes {
-                set_guest_system_info: 1,
-                set_guest_system_info_ext: 64,
-                free: 10,
-                dup_object: 21,
-                unloading_guest_driver: 47,
-                get_gsp_static_info: 65,
-                init_gsp_trace_crash_buffer: 228,
-                continuation_record: 71,
-                gsp_set_system_info: 72,
-                set_registry: 73,
-                ecc_notifier_write_ack: 202,
-                update_bar_pde: 70,
-                gsp_rm_control: 76,
-                gsp_rm_alloc: 103,
-                gsp_init_done: 0x1001,
-                post_event: 0x1002,
-                rc_triggered: 0x1003,
-                set_page_directory:
-                    kf_abi::generated::matrix::RPC_FUNCTIONS_NV_VGPU_MSG_FUNCTION_SET_PAGE_DIRECTORY
-                        .everywhere_u32(),
-                unset_page_directory:
-                    kf_abi::generated::matrix::RPC_FUNCTIONS_NV_VGPU_MSG_FUNCTION_UNSET_PAGE_DIRECTORY
-                        .everywhere_u32(),
-            },
-        },
-        element_size_max: table.gsp_element_size_max(),
-        init_args: InitArgsLayout {
-            shared_mem_pa_off: 0,
-            pte_count_off: 8,
-            cmd_queue_off_off: 16,
-            stat_queue_off_off: 24,
-            min_size: init.min_size(),
-            element_hdr_size_off: init.element_hdr_size_off(),
-        },
-        driver: *table,
-    }
+    .expect("580.65.06 assembles")
 }
 
 /// The device the way kf3 runs it: the FSM, the Blackwell model, the guest's RAM, and the guest's own
@@ -246,15 +209,14 @@ impl Dev {
         self.ram.put64(l.fmc + FMC_BOOT_ARGS_OFF, l.array);
         self.ram.put64(l.array, RMARGS_ID);
         self.ram.put64(l.array + 8, l.args);
-        let mut args = vec![0u8; il.min_size.max(64)];
-        args[il.shared_mem_pa_off..il.shared_mem_pa_off + 8]
-            .copy_from_slice(&l.region.to_le_bytes());
-        args[il.cmd_queue_off_off..il.cmd_queue_off_off + 8]
-            .copy_from_slice(&CMD_OFF.to_le_bytes());
-        args[il.stat_queue_off_off..il.stat_queue_off_off + 8]
-            .copy_from_slice(&STAT_OFF.to_le_bytes());
-        args[il.pte_count_off..il.pte_count_off + 4]
-            .copy_from_slice(&(REGION_PAGES as u32).to_le_bytes());
+        let mut args = vec![0u8; il.min_size().max(64)];
+        let mut set = |f: kf_abi::versions::InitArgField, v: u64| {
+            args[f.off..f.end()].copy_from_slice(&v.to_le_bytes()[..f.bytes]);
+        };
+        set(il.shared_mem_pa, l.region);
+        set(il.cmd_queue_off, CMD_OFF);
+        set(il.stat_queue_off, STAT_OFF);
+        set(il.pte_count, REGION_PAGES);
         self.ram.put(l.args, &args);
         for i in 0..REGION_PAGES {
             self.ram.put64(l.region + i * 8, l.region + i * PAGE);
@@ -268,11 +230,17 @@ impl Dev {
             msg_size: ELEM as u32,
             msg_count: COUNT as u32,
             write_ptr: 0,
-            flags: fsm_abi.msgq.swap_rx_flag,
+            flags: match fsm_abi.msgq.wire.pointers {
+                kf_abi::versions::MsgqPointerWire::InBackingStore { swap_rx_flag, .. } => {
+                    swap_rx_flag
+                }
+                kf_abi::versions::MsgqPointerWire::Registers => 0,
+            },
             rx_hdr_off: RX_HDR_OFF as u32,
             entry_off: ELEM as u32,
         };
-        self.ram.put(l.region + CMD_OFF, &hdr.encode());
+        self.ram
+            .put(l.region + CMD_OFF, &hdr.encode(&fsm_abi.msgq.wire));
     }
 
     /// One trapped BAR0 word, applied by the drainer.

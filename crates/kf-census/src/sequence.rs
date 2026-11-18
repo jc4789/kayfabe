@@ -71,7 +71,13 @@ impl<W: Write> Sequence<W> {
                 m.element_size,
                 self.abi.element_size_max,
             )?;
-            decode_message(&self.abi.element, m.bytes, len, seq, &self.abi.driver)
+            decode_message(
+                &self.abi.element,
+                m.bytes,
+                len,
+                seq.unwrap_or(0),
+                &self.abi.driver,
+            )
         });
         let Ok(rpc) = decoded else {
             return writeln!(self.writer, "-\t-\t-\t-\t-\tunknown\t-\t-\t-\tbad_frame");
@@ -80,7 +86,12 @@ impl<W: Write> Sequence<W> {
         write!(
             self.writer,
             "{}\t{:#x}\t{:#x}\t{:#x}\t{}\t",
-            rpc.seq_num, e.function, e.rpc_result, e.rpc_result_private, e.sequence
+            rpc.seq_num
+                .map_or_else(|| "-".to_owned(), |s| s.to_string()),
+            e.function,
+            e.rpc_result,
+            e.rpc_result_private,
+            e.sequence
         )?;
         if e.function == self.abi.rpc.codes.gsp_rm_control {
             if let Ok(req) = self.abi.driver.decode_rpc_control(&rpc.payload) {

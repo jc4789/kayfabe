@@ -631,6 +631,18 @@ impl MsgqGeometry {
         &self.region
     }
 
+    /// 状態の列の見出しの位置（region の中のバイトの位置）。
+    #[must_use]
+    pub fn stat_header_off(&self) -> u64 {
+        self.stat_off
+    }
+
+    /// 見出しの形。
+    #[must_use]
+    pub fn wire(&self) -> MsgqWire {
+        self.wire
+    }
+
     fn in_store(&self) -> Option<(usize, usize)> {
         match self.wire.pointers {
             MsgqPointerWire::InBackingStore {

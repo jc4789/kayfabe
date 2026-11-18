@@ -458,18 +458,8 @@ impl Scrubber {
                 out[off..off + 4].copy_from_slice(&partial[off..off + 4]);
             }
         };
-        copy4(layout.seqnum_off());
-        if let Some(o) = layout.elem_count_off() {
+        for o in header_words(&layout) {
             copy4(o);
-        }
-        if let TransportHdr::Mctp {
-            header_off,
-            nvdm_off,
-            ..
-        } = layout.transport()
-        {
-            copy4(header_off);
-            copy4(nvdm_off);
         }
         let hdr = layout.hdr_size();
         let env_end = (hdr + RpcEnvelope::SIZE).min(n);
@@ -492,7 +482,7 @@ impl Scrubber {
         let table = self.abi.driver;
         let n = run.len();
         let hdr = layout.hdr_size();
-        let Ok(seq) = peek_seq_num(&layout, run) else {
+        let Ok(seq) = peek_seq_num(&layout, run).map(|s| s.unwrap_or(0)) else {
             self.stats.undecodable += 1;
             run.fill(0);
             return;
@@ -517,18 +507,8 @@ impl Scrubber {
                 out[off..off + 4].copy_from_slice(&run[off..off + 4]);
             }
         };
-        copy4(layout.seqnum_off());
-        if let Some(o) = layout.elem_count_off() {
+        for o in header_words(&layout) {
             copy4(o);
-        }
-        if let TransportHdr::Mctp {
-            header_off,
-            nvdm_off,
-            ..
-        } = layout.transport()
-        {
-            copy4(header_off);
-            copy4(nvdm_off);
         }
         let env_end = (hdr + RpcEnvelope::SIZE).min(extent);
         if hdr < env_end {
@@ -546,13 +526,40 @@ impl Scrubber {
         if run[extent..].iter().any(|&b| b != 0) {
             self.stats.padding_zeroed += 1;
         }
-        let co = layout.checksum_off();
-        if co + 4 <= n {
+        if let Some(co) = layout.checksum_off()
+            && co + 4 <= n
+        {
             let fold = checksum32(&out, extent);
             out[co..co + 4].copy_from_slice(&(fold ^ residual).to_le_bytes());
         }
         run.copy_from_slice(&out);
     }
+}
+
+/// 要素の見出しのうち、読み手が形を確かめる語の位置：`seqNum`、`elemCount`、MCTP と NVDM の見出し、
+/// 615 からの `mctpMagic` と二つの大きさと `reserved`。中身を消しても、この語は残す。
+fn header_words(layout: &kf_gsp::element::ElementLayout) -> Vec<usize> {
+    let mut out: Vec<usize> = [layout.seqnum_off(), layout.elem_count_off()]
+        .into_iter()
+        .flatten()
+        .collect();
+    if let TransportHdr::Mctp {
+        header_off,
+        nvdm_off,
+        ..
+    } = layout.transport()
+    {
+        out.extend([header_off, nvdm_off]);
+    }
+    if let Some(f) = layout.framing() {
+        out.extend([
+            f.magic_off,
+            f.payload_size_off,
+            f.nvdm_payload_size_off,
+            f.nvdm_reserved_off,
+        ]);
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -746,8 +753,9 @@ fn bind<W: Write>(
 ) {
     let hd = rec.header;
     let mut payload = rec.payload;
-    let geometry = TxHeader::decode(&payload).ok().filter(|t| {
-        payload.len() == TxHeader::BYTES
+    let wire = sc.abi.msgq.wire;
+    let geometry = TxHeader::decode(&wire, &payload).ok().filter(|t| {
+        payload.len() == wire.header_bytes
             && t.msg_size >= 16
             && t.msg_count != 0
             && t.msg_size <= 1 << 20

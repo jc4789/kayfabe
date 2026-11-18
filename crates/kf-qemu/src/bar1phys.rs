@@ -18,15 +18,17 @@
 //! A PM transition (`bInPMTransition`) preserves BAR1 on both sides
 //! (`kbusStatePreUnload_GM107` acts only without `GPU_STATE_FLAGS_PRESERVING`, `:775-786`).
 
-/// The fn-47 body (`rpc_unloading_guest_driver_v1F_07`, `g_rpc-structures.h:378-383`).
+/// GSP-RM の unload の中身：≤610 は fn 47 の本体（`rpc_unloading_guest_driver_v1F_07`、
+/// `g_rpc-structures.h:378-383`）、615 からは GMCAPI `GSP_SUSPEND` の旗
+/// （`ogkm-615.78.08: kernel_gsp.c:5868-5892`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Unloading {
     /// `bInPMTransition` — a suspend/hibernate: BAR1 is preserved.
     pub pm: bool,
     /// `bGc6Entering`.
     pub gc6: bool,
-    /// `newLevel`.
-    pub level: u32,
+    /// `newLevel`（fn 47 だけが運ぶ。`GSP_SUSPEND` には無い）。
+    pub level: Option<u32>,
 }
 
 impl Unloading {
@@ -96,7 +98,7 @@ pub fn decode_unloading(
     Ok(Unloading {
         pm: get("bInPMTransition")? != 0,
         gc6: get("bGc6Entering")? != 0,
-        level: u32::try_from(get("newLevel")?).unwrap_or(u32::MAX),
+        level: Some(u32::try_from(get("newLevel")?).unwrap_or(u32::MAX)),
     })
 }
 
@@ -255,7 +257,11 @@ mod tests {
     /// entry (RM state survives) and an undecodable body do nothing.
     #[test]
     fn a_teardown_frees_the_dead_rms_twins_and_a_pm_transition_touches_nothing() {
-        let u = |pm, gc6| Unloading { pm, gc6, level: 0 };
+        let u = |pm, gc6| Unloading {
+            pm,
+            gc6,
+            level: None,
+        };
         let all = UnloadActions {
             reseed_bar1: true,
             display_life_end: true,
@@ -305,12 +311,12 @@ mod tests {
             Unloading {
                 pm: false,
                 gc6: false,
-                level: 0
+                level: Some(0)
             }
         );
         assert!(u.gives_bar1_up());
         let s = decode_unloading(Some(layout()), &[1, 0, 0, 0, 3, 0, 0, 0]).unwrap();
-        assert_eq!((s.pm, s.level), (true, 3));
+        assert_eq!((s.pm, s.level), (true, Some(3)));
         assert!(!s.gives_bar1_up());
     }
 

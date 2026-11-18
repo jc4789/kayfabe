@@ -127,7 +127,9 @@ pub fn tx_header() -> [u8; 32] {
         rx_hdr_off: 0x20,
         entry_off: ES as u32,
     }
-    .encode()
+    .encode(&abi().msgq.wire)
+    .try_into()
+    .expect("the bench header is 32 bytes")
 }
 
 /// Write runs into a capture the way a module would: whole entries, cut at the ring end and

@@ -9,32 +9,23 @@
 //!            u32 n_messages, then per message:
 //!              u32 seq, u32 function, u32 rpc_sequence, u32 rpc_result, u32 payload_len,
 //!              u32 run_len, [run_len] bytes exactly as encode_message returned them.
-use kf_abi::versions::GspElementWire;
-use kf_gsp::{ElementLayout, OutgoingRpc, TransportHdr, TxHeader, encode_message};
+use kf_abi::DriverVersion;
+use kf_abi::versions::{DriverAbiTable, table_for};
+use kf_gsp::{ElementLayout, OutgoingRpc, TxHeader, encode_message};
 use std::io::Write;
 
 const RPC_HEADER_VERSION: u32 = 0x0300_0000;
 const ELEMENT: u32 = 4096;
 const ELEMENT_MAX: u32 = 65536;
 
-fn layout(wire: GspElementWire) -> ElementLayout {
-    let transport = match wire.transport() {
-        None => TransportHdr::None,
-        Some(t) => TransportHdr::Mctp {
-            header_off: t.header_off,
-            header_word: t.header_word,
-            nvdm_off: t.nvdm_off,
-            nvdm_word: t.nvdm_word,
-        },
-    };
-    ElementLayout::new(
-        wire.hdr_size(),
-        wire.checksum_off(),
-        wire.seqnum_off(),
-        wire.elem_count_off(),
-        transport,
-    )
-    .expect("layout")
+/// 形ごとに一つの測った版の表：610 より前は 580.82.07、610 は 610.43.02。
+fn table(major: u16, minor: u16, patch: u16) -> &'static DriverAbiTable {
+    table_for(DriverVersion {
+        major,
+        minor,
+        patch,
+    })
+    .expect("a measured version")
 }
 
 fn put(out: &mut Vec<u8>, v: u32) {
@@ -49,8 +40,8 @@ fn main() {
     // Payload sizes chosen to hit: envelope only, tiny, one element, exactly full, two
     // elements, and the largest run (16 elements).
     let sizes: [usize; 9] = [0, 7, 100, 4000, 4016, 4017, 9000, 20_000, 65_536 - 48 - 32];
-    for (wire, id) in [(GspElementWire::Pre610, 1u32), (GspElementWire::From610_43_02, 2u32)] {
-        let l = layout(wire);
+    for (t, id) in [(table(580, 82, 7), 1u32), (table(610, 43, 2), 2u32)] {
+        let l = ElementLayout::from_wire(t.gsp_element_wire()).expect("layout");
         put(&mut out, id);
         put(&mut out, 0x40000);
         let hdr = TxHeader {
@@ -63,7 +54,7 @@ fn main() {
             rx_hdr_off: 32,
             entry_off: 4096,
         }
-        .encode();
+        .encode(&t.msgq_wire());
         out.extend_from_slice(&hdr);
         put(&mut out, 20);
         for i in 0..20u32 {

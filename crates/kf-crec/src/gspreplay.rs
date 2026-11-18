@@ -67,8 +67,8 @@ pub enum Observation {
     ElementPosted {
         /// The slot index.
         slot: u32,
-        /// The element's per-message sequence number.
-        seq_num: u32,
+        /// The element's per-message sequence number（615 からの形には無い）。
+        seq_num: Option<u32>,
         /// `rpc.function`.
         function: u32,
         /// `rpc.sequence` — the transaction id.
@@ -181,6 +181,7 @@ impl ObservationLog {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Projection {
     layout: ElementLayout,
+    wire: kf_abi::versions::MsgqWire,
     element_size: u32,
     stat_hdr: Vec<u64>,
     stat_write_ptr: Vec<u64>,
@@ -212,12 +213,15 @@ impl Projection {
                 stat_elements.push((i, *gpa));
             }
         }
+        // 位置が register にある版（615 から）では、記憶に書く位置は無い。
+        let pointer = |off: Option<u64>| off.map_or(Ok(Vec::new()), |o| starts(o, 4));
         Ok(Projection {
             layout,
+            wire: geom.wire(),
             element_size: geom.element_size(),
-            stat_hdr: starts(geom.stat_write_ptr_off() - TxHeader::WRITE_PTR_OFFSET, 4)?,
-            stat_write_ptr: starts(geom.stat_write_ptr_off(), 4)?,
-            cmd_read_ptr_ack: starts(geom.cmd_read_ptr_ack_off(), 4)?,
+            stat_hdr: starts(geom.stat_header_off(), 4)?,
+            stat_write_ptr: pointer(geom.stat_write_ptr_off())?,
+            cmd_read_ptr_ack: pointer(geom.cmd_read_ptr_ack_off())?,
             stat_elements,
         })
     }
@@ -226,13 +230,13 @@ impl Projection {
     /// structures the guest reads from us.
     #[must_use]
     pub fn classify(&self, gpa: u64, bytes: &[u8]) -> Option<Observation> {
-        if self.stat_hdr.contains(&gpa) && bytes.len() >= TxHeader::BYTES {
-            return TxHeader::decode(bytes)
-                .ok()
-                .map(|hdr| Observation::TxHeaderPublished {
+        if self.stat_hdr.contains(&gpa) && bytes.len() >= self.wire.header_bytes {
+            return TxHeader::decode(&self.wire, bytes).ok().map(|hdr| {
+                Observation::TxHeaderPublished {
                     queue: QueueId::Status,
                     hdr,
-                });
+                }
+            });
         }
         if bytes.len() == 4 {
             let mut b = [0u8; 4];
@@ -270,7 +274,10 @@ fn decode_posted(layout: &ElementLayout, slot: u32, bytes: &[u8]) -> Option<Obse
         Some(u32::from_le_bytes(b))
     };
     let hdr = layout.hdr_size();
-    let seq_num = word(layout.seqnum_off())?;
+    let seq_num = match layout.seqnum_off() {
+        Some(at) => Some(word(at)?),
+        None => None,
+    };
     let rpc_length = word(hdr + 8)?;
     let function = word(hdr + 12)?;
     let rpc_result = word(hdr + 16)?;
@@ -580,6 +587,10 @@ impl GspFaultTag<'_> {
             GspFault::DeclaredHeaderSizeMismatch { .. } => {
                 FaultTag("GspFault::DeclaredHeaderSizeMismatch")
             }
+            GspFault::EncryptedQueueRefused { .. } => FaultTag("GspFault::EncryptedQueueRefused"),
+            GspFault::UnexpectedNvdmType { .. } => FaultTag("GspFault::UnexpectedNvdmType"),
+            GspFault::GmcapiMalformed { .. } => FaultTag("GspFault::GmcapiMalformed"),
+            GspFault::InitArgFieldWidth { .. } => FaultTag("GspFault::InitArgFieldWidth"),
         }
     }
 }

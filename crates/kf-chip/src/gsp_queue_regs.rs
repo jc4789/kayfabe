@@ -99,6 +99,9 @@ mod tests {
         assert_eq!(encode(GspReg::GspQueueTail(0), &obs), Some(4));
         assert_eq!(encode(GspReg::GspMsgqHead(0), &obs), Some(3));
         assert_eq!(encode(GspReg::GspMsgqHead(1), &obs), Some(0));
-        assert_eq!(encode(GspReg::GspMsgqTail(0), &GspObservation::default()), Some(0));
+        assert_eq!(
+            encode(GspReg::GspMsgqTail(0), &GspObservation::default()),
+            Some(0)
+        );
     }
 }

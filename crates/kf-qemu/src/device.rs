@@ -3138,6 +3138,36 @@ impl Device {
                 pm_suspend = self.observe_unloading(c);
             }
         }
+        // 615 から：fn 72 と fn 65 の役目は GMCAPI の `GSP_INIT`、fn 47 の役目は `GSP_SUSPEND`。
+        for g in &r.gmcapi {
+            match *g {
+                kf_gsp::GmcapiEvent::GspInit { status } => {
+                    eprintln!("kf3: GSP GMCAPI GSP_INIT status={status:#x}");
+                    if let Some(dp) = self.display {
+                        crate::bootclean::BootSink::begin_life(dp);
+                    }
+                }
+                kf_gsp::GmcapiEvent::GspSuspend { pm, gc6 } => {
+                    let log = crate::bar1phys::bounded(
+                        self.fn47_logged.fetch_add(1, Ordering::Relaxed),
+                        64,
+                        "GSP_SUSPEND",
+                    );
+                    let u = crate::bar1phys::Unloading {
+                        pm,
+                        gc6,
+                        level: None,
+                    };
+                    if log {
+                        eprintln!(
+                            "kf3: GSP GMCAPI GSP_SUSPEND: PM_TRANSITION={pm} GC6_ENTERING={gc6}"
+                        );
+                    }
+                    self.apply_unload(&u, log);
+                    pm_suspend = pm && !gc6;
+                }
+            }
+        }
         for u in &r.unserviced {
             eprintln!("kf3: GSP rpc UNSERVICED {u:?}");
         }
@@ -3160,60 +3190,11 @@ impl Device {
             Ok(u) => {
                 if log {
                     eprintln!(
-                        "kf3: GSP fn 47 UNLOADING_GUEST_DRIVER seq={}: bInPMTransition={} bGc6Entering={} newLevel={} — {}",
-                        c.sequence,
-                        u.pm,
-                        u.gc6,
-                        u.level,
-                        if u.gives_bar1_up() {
-                            "the guest's RM gives BAR1 up"
-                        } else {
-                            "a PM transition: BAR1 is preserved"
-                        }
+                        "kf3: GSP fn 47 UNLOADING_GUEST_DRIVER seq={}: bInPMTransition={} bGc6Entering={} newLevel={:?}",
+                        c.sequence, u.pm, u.gc6, u.level,
                     );
                 }
-                let a = crate::bar1phys::unload_actions(Some(&u), self.gop.is_some());
-                // ★ GSP-RM's own unload returns BAR1 to physical mode on a real card (the same
-                // `kbusStatePreUnload`): the second of the two triggers (`crate::bar1phys`).
-                if a.reseed_bar1 {
-                    // ★ Review (2026-10-18): the RM life this unload belongs to — the VA thread's
-                    // scrub refuses to zero or clean a NEWER life's range (fn 72 moves it on)
-                    if let Some(dp) = self.display {
-                        self.mem
-                            .inbox
-                            .set_unload_life(crate::bootclean::BootSink::generation(dp));
-                    }
-                    self.mem.inbox.request_bar1_physical();
-                }
-                // ★★ 2026-10-13 (owner requirement, `docs/design/V3_DEVICE_RESET.md` §3): the
-                // display goes back to the boot framebuffer — GSP-RM's unload ends the display's
-                // guest life, and BAR1 `[0, G)` reaches store `[0, G)` again from here.
-                if a.display_life_end
-                    && let Some(dp) = self.display
-                {
-                    dp.rm_unloaded();
-                }
-                // ★★ Owner decision D4 (2026-10-13): the guest RM is gone, so every channel-plane
-                // client it left is dead — freed now, through the guest's own free path, as the
-                // statements its RM would have sent (never blocks; the host acts run on the act
-                // thread). A clean unload has freed them already: nothing is found.
-                if a.free_twins {
-                    // ★ Review (2026-10-18): the unload's scrub waits for these frees (a channel
-                    // still running writes vidmem): a barrier act behind them opens the gate
-                    let ticket = self.mem.inbox.unload_frees.request();
-                    let inbox = self.mem.inbox.clone();
-                    let freed = self
-                        .chans
-                        .free_dead_clients_then(std::sync::Arc::new(move || {
-                            inbox.unload_frees.done(ticket);
-                        }));
-                    if log && !freed.is_empty() {
-                        eprintln!(
-                            "kf3: GSP fn 47: the guest RM unloaded with {} client(s) still holding host objects {freed:x?} — freed (the twins are dead)",
-                            freed.len()
-                        );
-                    }
-                }
+                self.apply_unload(&u, log);
                 u.pm && !u.gc6
             }
             Err(e) if log => {
@@ -3221,6 +3202,63 @@ impl Device {
                 false
             }
             Err(_) => false,
+        }
+    }
+
+    /// GSP-RM の unload（fn 47 か `GSP_SUSPEND`）が装置に求める動き：BAR1 の物理の形への戻し、
+    /// 表示の生の終わり、死んだ client の解放（[`crate::bar1phys::unload_actions`]）。
+    fn apply_unload(&self, u: &crate::bar1phys::Unloading, log: bool) {
+        if log {
+            eprintln!(
+                "kf3: GSP unload — {}",
+                if u.gives_bar1_up() {
+                    "the guest's RM gives BAR1 up"
+                } else {
+                    "a PM transition: BAR1 is preserved"
+                }
+            );
+        }
+        let a = crate::bar1phys::unload_actions(Some(u), self.gop.is_some());
+        // ★ GSP-RM's own unload returns BAR1 to physical mode on a real card (the same
+        // `kbusStatePreUnload`): the second of the two triggers (`crate::bar1phys`).
+        if a.reseed_bar1 {
+            // ★ Review (2026-10-18): the RM life this unload belongs to — the VA thread's
+            // scrub refuses to zero or clean a NEWER life's range (fn 72 moves it on)
+            if let Some(dp) = self.display {
+                self.mem
+                    .inbox
+                    .set_unload_life(crate::bootclean::BootSink::generation(dp));
+            }
+            self.mem.inbox.request_bar1_physical();
+        }
+        // ★★ 2026-10-13 (owner requirement, `docs/design/V3_DEVICE_RESET.md` §3): the
+        // display goes back to the boot framebuffer — GSP-RM's unload ends the display's
+        // guest life, and BAR1 `[0, G)` reaches store `[0, G)` again from here.
+        if a.display_life_end
+            && let Some(dp) = self.display
+        {
+            dp.rm_unloaded();
+        }
+        // ★★ Owner decision D4 (2026-10-13): the guest RM is gone, so every channel-plane
+        // client it left is dead — freed now, through the guest's own free path, as the
+        // statements its RM would have sent (never blocks; the host acts run on the act
+        // thread). A clean unload has freed them already: nothing is found.
+        if a.free_twins {
+            // ★ Review (2026-10-18): the unload's scrub waits for these frees (a channel
+            // still running writes vidmem): a barrier act behind them opens the gate
+            let ticket = self.mem.inbox.unload_frees.request();
+            let inbox = self.mem.inbox.clone();
+            let freed = self
+                .chans
+                .free_dead_clients_then(std::sync::Arc::new(move || {
+                    inbox.unload_frees.done(ticket);
+                }));
+            if log && !freed.is_empty() {
+                eprintln!(
+                    "kf3: GSP unload: the guest RM unloaded with {} client(s) still holding host objects {freed:x?} — freed (the twins are dead)",
+                    freed.len()
+                );
+            }
         }
     }
 

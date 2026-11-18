@@ -184,8 +184,9 @@ pub(crate) fn message_entries(
 
 fn bind(an: &mut Analyzer, qs: &mut HashMap<(u16, Dir), Q>, rec: &Record) {
     let hd = rec.header;
-    let t = match TxHeader::decode(&rec.payload) {
-        Ok(t) if rec.payload.len() == TxHeader::BYTES => t,
+    let wire = an.abi().msgq.wire;
+    let t = match TxHeader::decode(&wire, &rec.payload) {
+        Ok(t) if rec.payload.len() == wire.header_bytes => t,
         other => {
             an.anomaly(
                 AnomalyKind::BadBind,

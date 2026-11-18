@@ -492,7 +492,9 @@ fn transport_encoded_stream_round_trips_through_the_capture_format_byte_for_byte
             &a.element,
             run,
             len,
-            kf_gsp::element::peek_seq_num(&a.element, run).unwrap(),
+            kf_gsp::element::peek_seq_num(&a.element, run)
+                .unwrap()
+                .expect("the bench element has seqNum"),
             &a.driver,
         )
         .unwrap();

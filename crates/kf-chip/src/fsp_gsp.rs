@@ -864,10 +864,7 @@ mod hwref_check {
                 (FALCON_HWCFG2, "NV_PFALCON_FALCON_HWCFG2"),
                 (FALCON_CPUCTL, "NV_PFALCON_FALCON_CPUCTL"),
                 (FALCON_DMATRFCMD, "NV_PFALCON_FALCON_DMATRFCMD"),
-                (
-                    crate::gsp_queue_regs::QUEUE_HEAD0,
-                    "NV_PGSP_QUEUE_HEAD(0)",
-                ),
+                (crate::gsp_queue_regs::QUEUE_HEAD0, "NV_PGSP_QUEUE_HEAD(0)"),
                 (
                     crate::gsp_queue_regs::QUEUE_COUNT,
                     "NV_PGSP_QUEUE_HEAD__SIZE_1",

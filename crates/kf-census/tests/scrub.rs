@@ -95,7 +95,10 @@ fn rechecksum(run: &mut [u8]) {
     let a = abi();
     let hdr = a.element.hdr_size();
     let rpc_len = u32::from_le_bytes(run[hdr + 8..hdr + 12].try_into().unwrap()) as usize;
-    let co = a.element.checksum_off();
+    let co = a
+        .element
+        .checksum_off()
+        .expect("the bench element has a checksum");
     run[co..co + 4].fill(0);
     let f = kf_gsp::checksum32(run, hdr + rpc_len);
     run[co..co + 4].copy_from_slice(&f.to_le_bytes());

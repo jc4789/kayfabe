@@ -619,7 +619,10 @@ impl Analyzer {
                 return;
             }
         };
-        self.check_seq(key, seq, m.ordinal);
+        // `seqNum` の無い形（615 から）では列の順は位置だけが決める。
+        if let Some(seq) = seq {
+            self.check_seq(key, seq, m.ordinal);
+        }
 
         let len = match peek_len(&layout, m.bytes, m.element_size, self.abi.element_size_max) {
             Ok(l) => l,
@@ -635,7 +638,7 @@ impl Analyzer {
                     "rec{} {:?}: elemCount {n} but length {} needs {}",
                     m.ordinal,
                     m.dir,
-                    len.rpc_length(),
+                    len.body_len(),
                     len.elements()
                 ),
             ),
@@ -678,7 +681,7 @@ impl Analyzer {
             }
         }
 
-        let inc = match decode_message(&layout, m.bytes, len, seq, &table) {
+        let inc = match decode_message(&layout, m.bytes, len, seq.unwrap_or(0), &table) {
             Ok(i) => i,
             Err(e) => {
                 self.fail(&m, "decode", e);
@@ -698,7 +701,9 @@ impl Analyzer {
         }
         if let Some(o) = m.obs {
             let mut bad = Vec::new();
-            if o.queue_sequence != seq {
+            if let Some(seq) = seq
+                && o.queue_sequence != seq
+            {
                 bad.push(format!(
                     "queue_sequence {} vs payload {seq}",
                     o.queue_sequence

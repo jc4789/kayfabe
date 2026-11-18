@@ -414,8 +414,7 @@ impl<'a> Replay<'a> {
                         // register drainer services it next; this replay IS the drainer, and runs
                         // it before the next record, which is the order the C (inline) produced.
                         while fsm.pending_command_doorbells() > 0 {
-                            let r =
-                                fsm.service_one_deferred_command(&mut ram, policy.as_mut())?;
+                            let r = fsm.service_one_deferred_command(&mut ram, policy.as_mut())?;
                             report.merge(r);
                         }
                         Ok(report)
@@ -439,7 +438,8 @@ impl<'a> Replay<'a> {
                 if let QueueState::Bound(b) = fsm.queue() {
                     let geom = b.geometry();
                     projection = Projection::new(geom, self.abi.element).ok();
-                    if let Ok(runs) = geom.region().runs(geom.stat_write_ptr_off(), 4)
+                    if let Some(off) = geom.stat_write_ptr_off()
+                        && let Ok(runs) = geom.region().runs(off, 4)
                         && let Some((gpa, _)) = runs.first()
                     {
                         ram.bind_pointers(*gpa);
@@ -596,7 +596,19 @@ fn canon(obs: &Observation) -> Vec<u8> {
         Observation::TxHeaderPublished { queue, hdr } => {
             v.push(1);
             v.push(*queue as u8);
-            v.extend_from_slice(&hdr.encode());
+            // 見出しの欄を 610 以前の並び（`msgqTxHeader` の 8 語）で置く。
+            for w in [
+                hdr.version,
+                hdr.size,
+                hdr.msg_size,
+                hdr.msg_count,
+                hdr.write_ptr,
+                hdr.flags,
+                hdr.rx_hdr_off,
+                hdr.entry_off,
+            ] {
+                v.extend_from_slice(&w.to_le_bytes());
+            }
         }
         Observation::ElementPosted {
             slot,
@@ -608,7 +620,16 @@ fn canon(obs: &Observation) -> Vec<u8> {
             payload_digest,
         } => {
             v.push(2);
-            for w in [slot, seq_num, function, sequence, rpc_result, rpc_length] {
+            // `seqNum` の無い形（615 から）は印 1 バイトで分ける。
+            v.push(u8::from(seq_num.is_some()));
+            for w in [
+                slot,
+                &seq_num.unwrap_or(0),
+                function,
+                sequence,
+                rpc_result,
+                rpc_length,
+            ] {
                 v.extend_from_slice(&w.to_le_bytes());
             }
             v.extend_from_slice(&payload_digest.to_le_bytes());
