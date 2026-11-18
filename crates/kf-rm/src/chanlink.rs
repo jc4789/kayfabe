@@ -62,6 +62,70 @@ pub const DISABLE_CHANNELS: u32 = kf_abi::submit::NV2080_CTRL_CMD_FIFO_DISABLE_C
 pub const TSG_PREEMPT: u32 = kf_abi::submit::NVA06C_CTRL_CMD_PREEMPT;
 /// `NV_ERR_INSUFFICIENT_PERMISSIONS`.
 const NV_ERR_INSUFFICIENT_PERMISSIONS: u32 = 0x1b;
+/// `NV_ERR_INVALID_PARAM_STRUCT`（`nvstatuscodes.h:87`）。
+const NV_ERR_INVALID_PARAM_STRUCT: u32 = 0x3a;
+/// `NV_ERR_INVALID_STATE`（`nvstatuscodes.h:93`）。
+const NV_ERR_INVALID_STATE: u32 = 0x40;
+/// ★ `NV2080_CTRL_CMD_FIFO_RUNLIST_SET_SCHED_POLICY`（`ogkm-615.78.08: ctrl2080fifo.h:599-690`。id は :673、
+/// 引数は `{NvU32 flags; NvU32 schedPolicy}` で :687-690。580.65.06 から 615.78.08 までの六つの tag で同じ）。
+/// 輸出の旗は `0x68`＝`ROUTE_TO_PHYSICAL | PRIVILEGED_IF_RS_ACCESS_DISABLED | NON_PRIVILEGED`、
+/// accessRight は `RS_ACCESS_NICE`（`g_subdevice_nvoc.c:9182-9193`、`control.h:199-230`）なので、ゲストの
+/// CPU-RM が権利を確かめてから physical RM（kf3）へ送る。体は physical RM にある。
+pub const SET_SCHED_POLICY: u32 = 0x2080_1115;
+/// `sizeof(NV2080_CTRL_FIFO_RUNLIST_SET_SCHED_POLICY_PARAMS)`。
+const SCHED_POLICY_PARAMS_SIZE: usize = 8;
+/// `NV2080_CTRL_CMD_FIFO_RUNLIST_SET_SCHED_POLICY_FLAGS_RESTORE`（0:0）の `_TRUE`（`ctrl2080fifo.h:681-683`）。
+const SCHED_POLICY_FLAGS_RESTORE: u32 = 1;
+/// policy の値の上：`DEFAULT` 0、`CHANNEL_INTERLEAVED` 1、`CHANNEL_INTERLEAVED_WDDM` 2（`ctrl2080fifo.h:676-678`）。
+const SCHED_POLICY_LAST: u32 = 2;
+
+/// ★ この VM の runlist の scheduling policy（`SET_SCHED_POLICY`）。physical RM が持つ状態で、policy と、
+/// それを決めた subdevice の組。上流の約束（`ctrl2080fifo.h:599-668`）：決めた policy は、決めた全部の客が
+/// RESTORE するか死ぬまで、別の policy に変えられない（別の客は `NV_ERR_INVALID_STATE`）。同じ客は、ほかに
+/// 同じ policy の持ち主がいなければ変えられる（RESTORE してから決めるのと同じ）。客の死は subdevice の解放で、
+/// CPU-RM はそれを physical RM に送ってから自分の `bSchedPolicySet` を戻す（`subdevice.c:240-264`）。
+///
+/// ⊘ ホストには何も送らない。この VM の channel はホストの runlist にあり、KWin と分けている。ホストの
+/// policy は GPU 全体のもので、決めるにはホストで `RS_ACCESS_NICE`（`CAP_SYS_NICE`、`os-interface.c:396-411`）
+/// が要り、kf3 は特権を持たない。決めた policy が runlist の順を変えるのは、TSG の interleave level が既定の
+/// `MEDIUM`（`kernel_channel_group_api.c:305-310`）から離れた時だけで、それは `SET_INTERLEAVE_LEVEL`・
+/// `MAKE_REALTIME` の仕事である。この二つは別の control で、ここでは答えない。
+#[derive(Debug, Default)]
+struct SchedPolicy {
+    /// 持ち主がいる間の policy。
+    policy: u32,
+    /// policy を決めた `(hClient, subdevice)`。
+    holders: std::collections::BTreeSet<(u32, u32)>,
+}
+
+impl SchedPolicy {
+    /// `(client, subdevice)` の求め。答えは RM の状態の符号。
+    fn ask(&mut self, who: (u32, u32), flags: u32, policy: u32) -> Result<(), u32> {
+        if flags & SCHED_POLICY_FLAGS_RESTORE != 0 {
+            self.holders.remove(&who);
+            return Ok(());
+        }
+        if policy > SCHED_POLICY_LAST {
+            return Err(NV_ERR_NOT_SUPPORTED);
+        }
+        let only_me = self.holders.len() == 1 && self.holders.contains(&who);
+        if self.holders.is_empty() || only_me || self.policy == policy {
+            if only_me && self.policy != policy {
+                self.holders.clear();
+            }
+            self.policy = policy;
+            self.holders.insert(who);
+            return Ok(());
+        }
+        Err(NV_ERR_INVALID_STATE)
+    }
+
+    /// `(client, object)` の解放：その subdevice か、client の全部（`client == object`）の持ち分を戻す。
+    fn on_free(&mut self, client: u32, object: u32) {
+        self.holders
+            .retain(|&(c, o)| c != client || (client != object && o != object));
+    }
+}
 /// `NV_ERR_INVALID_OBJECT_HANDLE` (`nvstatuscodes.h:80`).
 const NV_ERR_INVALID_OBJECT_HANDLE: u32 = 0x33;
 /// ★ 2026-10-07 (Windows run29): `NV0080_CTRL_DMA_SET_DEFAULT_VASPACE` (`ogkm-580.65.06:
@@ -889,6 +953,8 @@ pub struct ChannelPolicy {
     chan_props: Option<kf_abi::fifoctl::ChannelPropsLayout>,
     /// ★ 2026-10-07: `SET_DEFAULT_VASPACE` at the guest's measured version.
     default_vas: Option<DefaultVaspaceCtl>,
+    /// ★ この VM の runlist の scheduling policy（[`SET_SCHED_POLICY`]）。
+    sched_policy: SchedPolicy,
     /// The deferred outcome of the command last carried (`CommandPolicy::defers`).
     pending: Option<kf_gsp::Deferred>,
     /// Statements carried.
@@ -937,6 +1003,7 @@ impl ChannelPolicy {
             device_vas_bound: Default::default(),
             chan_props,
             default_vas,
+            sched_policy: SchedPolicy::default(),
             pending: None,
             carried: 0,
             refused: 0,
@@ -1540,6 +1607,9 @@ impl ChannelPolicy {
         }
         if self.chan_props.is_some_and(|l| l.cmd == h.cmd) {
             return self.set_channel_properties(cmd, &h);
+        }
+        if h.cmd == SET_SCHED_POLICY {
+            return Some(self.set_sched_policy(cmd, &h));
         }
         let Some(params) = h
             .params_at
@@ -2150,6 +2220,57 @@ impl ChannelPolicy {
         })
     }
 
+    /// ★ [`SET_SCHED_POLICY`]：この VM の policy の状態（[`SchedPolicy`]）から答える。ホストには送らない。
+    fn set_sched_policy(&mut self, cmd: &RpcCommand, h: &kf_abi::view::RpcControlReq) -> Reply {
+        let p = (h.params_size as usize == SCHED_POLICY_PARAMS_SIZE)
+            .then(|| {
+                h.params_at
+                    .checked_add(SCHED_POLICY_PARAMS_SIZE)
+                    .and_then(|e| cmd.payload.get(h.params_at..e))
+            })
+            .flatten();
+        let Some(p) = p else {
+            return Self::refusal(
+                NV_ERR_INVALID_PARAM_STRUCT,
+                &format!(
+                    "SET_SCHED_POLICY の引数は {} byte で、{SCHED_POLICY_PARAMS_SIZE} byte ではない",
+                    h.params_size
+                ),
+                cmd,
+            );
+        };
+        let flags = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+        let policy = u32::from_le_bytes([p[4], p[5], p[6], p[7]]);
+        let who = (h.client, h.object);
+        match self.sched_policy.ask(who, flags, policy) {
+            Ok(()) => {
+                eprintln!(
+                    "kf-rm: chanlink: SET_SCHED_POLICY {:#x}:{:#x} flags {flags:#x} policy {policy}：この VM の policy は {}（持ち主 {}）。ホストの runlist には送らない",
+                    h.client,
+                    h.object,
+                    self.sched_policy.policy,
+                    self.sched_policy.holders.len()
+                );
+                Reply {
+                    rpc_result_private: None,
+                    rpc_result: NV_OK,
+                    body: cmd.payload.clone(),
+                }
+            }
+            Err(status) => Self::refusal(
+                status,
+                &format!(
+                    "SET_SCHED_POLICY {:#x}:{:#x} policy {policy}：この VM の policy {} を {} 個の持ち主が持つ",
+                    h.client,
+                    h.object,
+                    self.sched_policy.policy,
+                    self.sched_policy.holders.len()
+                ),
+                cmd,
+            ),
+        }
+    }
+
     /// ★ 2026-10-07 (Windows run34): `NV0080_CTRL_CMD_FIFO_SET_CHANNEL_PROPERTIES`. Only the
     /// engine-timeslice property is carried ([`ChanStatement::ChannelTimeslice`]); the plane applies
     /// it as a real `SET_TIMESLICE` on the channel's own host group and the reply is held until
@@ -2267,6 +2388,7 @@ impl ChannelPolicy {
     fn on_free(&mut self, cmd: &RpcCommand) -> Option<Reply> {
         let f = self.abi.decode_free(&cmd.payload).ok()?;
         let (client, object) = (f.client, f.handle);
+        self.sched_policy.on_free(client, object);
         // Device share bindings cannot silently attach to a replacement target with reused handles.
         let removed = crate::alias_index::free_keys(&self.devices, client, object);
         for key in removed {
@@ -4367,6 +4489,76 @@ mod tests {
         assert!(is_rm_internal_client(0xc1e0_0006));
         assert!(!is_rm_internal_client(0xc1d0_0006), "the user base");
         assert!(!is_rm_internal_client(0xe000_0001), "a VF client");
+    }
+    /// ★ [`SET_SCHED_POLICY`] は上流の約束（`ctrl2080fifo.h:599-668`）どおりにこの VM の状態から答える。
+    /// 決めた policy は別の客を `NV_ERR_INVALID_STATE` で止め、ただ一人の持ち主は変えられ、RESTORE と
+    /// subdevice の解放と client の解放で持ち分が戻る。plane には何も渡さない。
+    #[test]
+    fn sched_policy_is_this_vms_state_with_the_upstream_lock() {
+        let abi = *kf_abi::versions::table_for(kf_abi::versions::BENCH_DRIVER).unwrap();
+        let carried = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let c2 = carried.clone();
+        let mut link = ChannelPolicy::new(
+            abi,
+            kf_abi::GuestOs::Linux,
+            std::sync::Arc::new(move |_| {
+                c2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                ChanAnswer::NotOurs
+            }),
+        );
+        let ask = |link: &mut ChannelPolicy, c: u32, o: u32, flags: u32, policy: u32| {
+            let p: Vec<u8> = [flags, policy]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect();
+            link.respond(&control_on(c, o, SET_SCHED_POLICY, &p))
+                .expect("答える")
+                .rpc_result
+        };
+        let free = |link: &mut ChannelPolicy, c: u32, o: u32| {
+            link.respond(&RpcCommand {
+                function: RpcFunction::Free,
+                code: 10,
+                sequence: 1,
+                payload: [c, 0, o, 0]
+                    .into_iter()
+                    .flat_map(u32::to_le_bytes)
+                    .collect(),
+                elements: 1,
+                delivered: Vec::new(),
+            });
+        };
+        let (a, b) = ((0xc1d0_0001, 0x5c00_0002), (0xc1d0_0002, 0x5c00_0002));
+        // NVK の合成の描き手の求め
+        assert_eq!(ask(&mut link, a.0, a.1, 0, 1), NV_OK);
+        // 別の客は同じ policy に加われ、別の policy は断られる
+        assert_eq!(ask(&mut link, b.0, b.1, 0, 0), NV_ERR_INVALID_STATE);
+        assert_eq!(ask(&mut link, b.0, b.1, 0, 1), NV_OK);
+        // 持ち主が二人の間は、a も変えられない
+        assert_eq!(ask(&mut link, a.0, a.1, 0, 2), NV_ERR_INVALID_STATE);
+        // b の subdevice の解放で b の持ち分が戻り、a ひとりなら変えられる
+        free(&mut link, b.0, b.1);
+        assert_eq!(ask(&mut link, a.0, a.1, 0, 2), NV_OK);
+        assert_eq!(ask(&mut link, b.0, b.1, 0, 1), NV_ERR_INVALID_STATE);
+        // RESTORE（policy は見ない）で a が手放すと、誰でも決められる
+        assert_eq!(ask(&mut link, a.0, a.1, 1, 0x7777), NV_OK);
+        assert_eq!(ask(&mut link, b.0, b.1, 0, 1), NV_OK);
+        // client の全体の解放も持ち分を戻す
+        free(&mut link, b.0, b.0);
+        assert_eq!(ask(&mut link, a.0, a.1, 0, 0), NV_OK);
+        // 上流に無い policy と、形の違う引数
+        assert_eq!(ask(&mut link, b.0, b.1, 0, 3), NV_ERR_NOT_SUPPORTED);
+        assert_eq!(
+            link.respond(&control_on(b.0, b.1, SET_SCHED_POLICY, &[0; 4]))
+                .expect("答える")
+                .rpc_result,
+            NV_ERR_INVALID_PARAM_STRUCT
+        );
+        assert_eq!(
+            carried.load(std::sync::atomic::Ordering::Relaxed),
+            2,
+            "plane に渡ったのは二つの解放だけ"
+        );
     }
 }
 
