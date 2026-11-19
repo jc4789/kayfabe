@@ -89,7 +89,7 @@ const SCHED_POLICY_LAST: u32 = 2;
 /// policy は GPU 全体のもので、決めるにはホストで `RS_ACCESS_NICE`（`CAP_SYS_NICE`、`os-interface.c:396-411`）
 /// が要り、kf3 は特権を持たない。決めた policy が runlist の順を変えるのは、TSG の interleave level が既定の
 /// `MEDIUM`（`kernel_channel_group_api.c:305-310`）から離れた時だけで、それは `SET_INTERLEAVE_LEVEL`・
-/// `MAKE_REALTIME` の仕事である。この二つは別の control で、ここでは答えない。
+/// `MAKE_REALTIME` の仕事で、[`RunlistOrder`] が答える。
 #[derive(Debug, Default)]
 struct SchedPolicy {
     /// 持ち主がいる間の policy。
@@ -124,6 +124,59 @@ impl SchedPolicy {
     fn on_free(&mut self, client: u32, object: u32) {
         self.holders
             .retain(|&(c, o)| c != client || (client != object && o != object));
+    }
+}
+
+/// `NV_ERR_INVALID_OBJECT`（`nvstatuscodes.h:78`）。
+const NV_ERR_INVALID_OBJECT: u32 = 0x31;
+/// ★ `NVA06C_CTRL_CMD_MAKE_REALTIME`（`ogkm-615.78.08: ctrla06c.h:367-401`）。引数は `{NvBool bRealtime}`。
+/// 輸出の旗は `0x48`＝`ROUTE_TO_PHYSICAL | NON_PRIVILEGED`、accessRight は `RS_ACCESS_NICE`
+/// （`g_kernel_channel_group_api_nvoc.c:466-479`）なので、ゲストの CPU-RM が権利を確かめてから kf3 へ送る。
+pub const MAKE_REALTIME: u32 = 0xa06c_0110;
+/// `sizeof(NVA06C_CTRL_MAKE_REALTIME_PARAMS)`。
+const MAKE_REALTIME_PARAMS_SIZE: usize = 1;
+/// ★ `NVA06F_CTRL_CMD_RESTART_RUNLIST`（`ctrla06fgpfifo.h:207-214`）。引数は `{NvBool bForceRestart;
+/// NvBool bBypassWait}`。旗と accessRight は `MAKE_REALTIME` と同じ（`g_kernel_channel_nvoc.c:584-597`）。
+pub const RESTART_RUNLIST: u32 = 0xa06f_0111;
+/// `sizeof(NVA06F_CTRL_RESTART_RUNLIST_PARAMS)`。
+const RESTART_RUNLIST_PARAMS_SIZE: usize = 2;
+/// ★ `NVA06C_CTRL_CMD_SET_INTERLEAVE_LEVEL`（`ctrla06c.h:238-276`）。引数は `{NvU32 tsgInterleaveLevel}`。
+/// 輸出の旗は `0x10028` で ROUTE_TO_PHYSICAL を持たないが、体（`kernel_channel_group_api.c:1404-1444`）は
+/// GSP の客では同じ control を physical RM へ送り、`NV_OK` の時だけ自分の TSG の level を変える。
+pub const SET_INTERLEAVE_LEVEL: u32 = 0xa06c_0107;
+/// `sizeof(NVA06C_CTRL_INTERLEAVE_LEVEL_PARAMS)`。
+const INTERLEAVE_LEVEL_PARAMS_SIZE: usize = 4;
+/// level の値の上：`LOW` 0、`MEDIUM` 1、`HIGH` 2（`ctrla06c.h:274-276`）。
+const INTERLEAVE_LEVEL_LAST: u32 = 2;
+
+/// ★ この VM の TSG の runlist の順：realtime（`MAKE_REALTIME`）と interleave level
+/// （`SET_INTERLEAVE_LEVEL`）。physical RM が持つ状態。
+///
+/// ⊘ ホストの runlist には何も送らない。realtime の TSG は、runlist で一番高い interleave level と先頭の
+/// 位置を取り、ほかの全部の channel の COMPUTE の preemption を CTA にする（`ctrla06c.h:370-381`）。interleave
+/// level も runlist の中の順を変える。ホストの runlist は KWin と分けていて、それを変えるにはホストで
+/// `RS_ACCESS_NICE` が要り、kf3 は特権を持たない。なので、この順はこの VM の中の状態で、ホストの GPU の上の
+/// 順と preemption は変わらない。`RESTART_RUNLIST` も同じ理由で、ホストの runlist を止めて起こし直さない：
+/// 先に走らせる realtime の TSG がホストに無いので、起こし直しで前に出るものが無い。
+#[derive(Debug, Default)]
+struct RunlistOrder {
+    /// realtime の `(hClient, hTsg)`。
+    realtime: std::collections::BTreeSet<(u32, u32)>,
+    /// 既定の `MEDIUM` から変えた `(hClient, hTsg)` → level。
+    levels: std::collections::BTreeMap<(u32, u32), u32>,
+    /// TSG の中の channel：`(hClient, hChannel)` → `hTsg`。
+    members: std::collections::BTreeMap<(u32, u32), u32>,
+    /// 答えた `RESTART_RUNLIST` の数。
+    restarts: u64,
+}
+
+impl RunlistOrder {
+    /// `(client, object)` の解放：その TSG と channel か、client の全部（`client == object`）を忘れる。
+    fn on_free(&mut self, client: u32, object: u32) {
+        let gone = |&(c, o): &(u32, u32)| c == client && (client == object || o == object);
+        self.realtime.retain(|k| !gone(k));
+        self.levels.retain(|k, _| !gone(k));
+        self.members.retain(|k, t| !gone(k) && !gone(&(k.0, *t)));
     }
 }
 /// `NV_ERR_INVALID_OBJECT_HANDLE` (`nvstatuscodes.h:80`).
@@ -955,6 +1008,8 @@ pub struct ChannelPolicy {
     default_vas: Option<DefaultVaspaceCtl>,
     /// ★ この VM の runlist の scheduling policy（[`SET_SCHED_POLICY`]）。
     sched_policy: SchedPolicy,
+    /// ★ この VM の TSG の runlist の順（[`MAKE_REALTIME`]・[`SET_INTERLEAVE_LEVEL`]）。
+    order: RunlistOrder,
     /// The deferred outcome of the command last carried (`CommandPolicy::defers`).
     pending: Option<kf_gsp::Deferred>,
     /// Statements carried.
@@ -1004,6 +1059,7 @@ impl ChannelPolicy {
             chan_props,
             default_vas,
             sched_policy: SchedPolicy::default(),
+            order: RunlistOrder::default(),
             pending: None,
             carried: 0,
             refused: 0,
@@ -1377,6 +1433,9 @@ impl ChannelPolicy {
         let params = crate::rmrpc::alloc_params_window(&self.abi, body)?;
         let f = self.abi.decode_channel_alloc_facts(params).ok()?;
         let tsg = self.tsgs.get(&(h.client, h.parent)).copied();
+        if tsg.is_some() {
+            self.order.members.insert((h.client, h.handle), h.parent);
+        }
         // The device the channel hangs off: its parent, or its group's parent.
         let device = tsg.map_or(h.parent, |t| t.0);
         let ctx_vas = self
@@ -1610,6 +1669,9 @@ impl ChannelPolicy {
         }
         if h.cmd == SET_SCHED_POLICY {
             return Some(self.set_sched_policy(cmd, &h));
+        }
+        if matches!(h.cmd, MAKE_REALTIME | SET_INTERLEAVE_LEVEL | RESTART_RUNLIST) {
+            return Some(self.runlist_order(cmd, &h));
         }
         let Some(params) = h
             .params_at
@@ -2271,6 +2333,94 @@ impl ChannelPolicy {
         }
     }
 
+    /// ★ [`MAKE_REALTIME`]・[`SET_INTERLEAVE_LEVEL`]・[`RESTART_RUNLIST`]：この VM の runlist の順
+    /// （[`RunlistOrder`]）から答える。ホストには送らない。引数の形の違いは `NV_ERR_INVALID_PARAM_STRUCT`、
+    /// 知らない TSG と channel は `NV_ERR_INVALID_OBJECT`、上流に無い level は `NV_ERR_INVALID_ARGUMENT`。
+    fn runlist_order(&mut self, cmd: &RpcCommand, h: &kf_abi::view::RpcControlReq) -> Reply {
+        let (name, size) = match h.cmd {
+            MAKE_REALTIME => ("MAKE_REALTIME", MAKE_REALTIME_PARAMS_SIZE),
+            SET_INTERLEAVE_LEVEL => ("SET_INTERLEAVE_LEVEL", INTERLEAVE_LEVEL_PARAMS_SIZE),
+            _ => ("RESTART_RUNLIST", RESTART_RUNLIST_PARAMS_SIZE),
+        };
+        let p = (h.params_size as usize == size)
+            .then(|| {
+                h.params_at
+                    .checked_add(size)
+                    .and_then(|e| cmd.payload.get(h.params_at..e))
+            })
+            .flatten();
+        let Some(p) = p else {
+            return Self::refusal(
+                NV_ERR_INVALID_PARAM_STRUCT,
+                &format!("{name} の引数は {} byte で、{size} byte ではない", h.params_size),
+                cmd,
+            );
+        };
+        let who = (h.client, h.object);
+        let known = if h.cmd == RESTART_RUNLIST {
+            self.order.members.contains_key(&who)
+        } else {
+            self.tsgs.contains_key(&who)
+        };
+        if !known {
+            return Self::refusal(
+                NV_ERR_INVALID_OBJECT,
+                &format!(
+                    "{name} {:#x}:{:#x}：この VM の {} ではない",
+                    h.client,
+                    h.object,
+                    if h.cmd == RESTART_RUNLIST { "TSG の channel" } else { "TSG" }
+                ),
+                cmd,
+            );
+        }
+        match h.cmd {
+            MAKE_REALTIME => {
+                let on = p[0] != 0;
+                if on {
+                    self.order.realtime.insert(who);
+                } else {
+                    self.order.realtime.remove(&who);
+                }
+                eprintln!(
+                    "kf-rm: chanlink: MAKE_REALTIME {:#x}:{:#x} {on}：この VM の realtime の TSG は {} 個。ホストの runlist の順は変えない",
+                    h.client,
+                    h.object,
+                    self.order.realtime.len()
+                );
+            }
+            SET_INTERLEAVE_LEVEL => {
+                let level = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+                if level > INTERLEAVE_LEVEL_LAST {
+                    return Self::refusal(
+                        NV_ERR_INVALID_ARGUMENT,
+                        &format!("SET_INTERLEAVE_LEVEL {:#x}:{:#x} level {level}", h.client, h.object),
+                        cmd,
+                    );
+                }
+                self.order.levels.insert(who, level);
+                eprintln!(
+                    "kf-rm: chanlink: SET_INTERLEAVE_LEVEL {:#x}:{:#x} level {level}：この VM の中の順。ホストの runlist の順は変えない",
+                    h.client, h.object
+                );
+            }
+            _ => {
+                self.order.restarts += 1;
+                if self.order.restarts == 1 || self.order.restarts.is_power_of_two() {
+                    eprintln!(
+                        "kf-rm: chanlink: RESTART_RUNLIST {:#x}:{:#x}（{} 回目）：ホストに realtime の TSG は無く、起こし直さない",
+                        h.client, h.object, self.order.restarts
+                    );
+                }
+            }
+        }
+        Reply {
+            rpc_result_private: None,
+            rpc_result: NV_OK,
+            body: cmd.payload.clone(),
+        }
+    }
+
     /// ★ 2026-10-07 (Windows run34): `NV0080_CTRL_CMD_FIFO_SET_CHANNEL_PROPERTIES`. Only the
     /// engine-timeslice property is carried ([`ChanStatement::ChannelTimeslice`]); the plane applies
     /// it as a real `SET_TIMESLICE` on the channel's own host group and the reply is held until
@@ -2389,6 +2539,7 @@ impl ChannelPolicy {
         let f = self.abi.decode_free(&cmd.payload).ok()?;
         let (client, object) = (f.client, f.handle);
         self.sched_policy.on_free(client, object);
+        self.order.on_free(client, object);
         // Device share bindings cannot silently attach to a replacement target with reused handles.
         let removed = crate::alias_index::free_keys(&self.devices, client, object);
         for key in removed {
@@ -4558,6 +4709,63 @@ mod tests {
             carried.load(std::sync::atomic::Ordering::Relaxed),
             2,
             "plane に渡ったのは二つの解放だけ"
+        );
+    }
+
+    /// ★ [`MAKE_REALTIME`]・[`SET_INTERLEAVE_LEVEL`]・[`RESTART_RUNLIST`] は、この VM の TSG と channel に
+    /// この VM の状態から答え、plane（ホスト）へは何も渡さない。知らない TSG と channel、形の違う引数、上流に
+    /// 無い level は断り、解放で状態が戻る。
+    #[test]
+    fn runlist_order_is_this_vms_state() {
+        let abi = *kf_abi::versions::table_for(kf_abi::versions::BENCH_DRIVER).unwrap();
+        let carried = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let c2 = carried.clone();
+        let mut link = ChannelPolicy::new(
+            abi,
+            kf_abi::GuestOs::Linux,
+            std::sync::Arc::new(move |_| {
+                c2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                ChanAnswer::NotOurs
+            }),
+        );
+        let (client, tsg, chan) = (0xc1d0_0001, 0x5c00_0010, 0x5c00_0011);
+        // TSG と、その中の channel の alloc が残す事実
+        link.tsgs.insert((client, tsg), (0x5c00_0001, 0, 1));
+        link.order.members.insert((client, chan), tsg);
+        let ask = |link: &mut ChannelPolicy, o: u32, ctrl: u32, p: &[u8]| {
+            link.respond(&control_on(client, o, ctrl, p))
+                .expect("答える")
+                .rpc_result
+        };
+        // NVK の合成の描き手：realtime にして、提出ごとに runlist を起こし直す
+        assert_eq!(ask(&mut link, tsg, MAKE_REALTIME, &[1]), NV_OK);
+        assert!(link.order.realtime.contains(&(client, tsg)));
+        assert_eq!(ask(&mut link, chan, RESTART_RUNLIST, &[0, 0]), NV_OK);
+        assert_eq!(ask(&mut link, chan, RESTART_RUNLIST, &[0, 0]), NV_OK);
+        assert_eq!(link.order.restarts, 2);
+        assert_eq!(ask(&mut link, tsg, MAKE_REALTIME, &[0]), NV_OK);
+        assert!(link.order.realtime.is_empty());
+        // interleave level
+        assert_eq!(ask(&mut link, tsg, SET_INTERLEAVE_LEVEL, &2u32.to_le_bytes()), NV_OK);
+        assert_eq!(link.order.levels.get(&(client, tsg)), Some(&2));
+        assert_eq!(
+            ask(&mut link, tsg, SET_INTERLEAVE_LEVEL, &3u32.to_le_bytes()),
+            NV_ERR_INVALID_ARGUMENT
+        );
+        // 知らない TSG と channel、形の違う引数
+        assert_eq!(ask(&mut link, 0x5c00_0099, MAKE_REALTIME, &[1]), NV_ERR_INVALID_OBJECT);
+        assert_eq!(ask(&mut link, tsg, RESTART_RUNLIST, &[0, 0]), NV_ERR_INVALID_OBJECT);
+        assert_eq!(ask(&mut link, tsg, MAKE_REALTIME, &[1, 0]), NV_ERR_INVALID_PARAM_STRUCT);
+        // TSG の解放で、realtime・level・中の channel を忘れる
+        assert_eq!(ask(&mut link, tsg, MAKE_REALTIME, &[1]), NV_OK);
+        link.order.on_free(client, tsg);
+        assert!(link.order.realtime.is_empty());
+        assert!(link.order.levels.is_empty());
+        assert!(link.order.members.is_empty());
+        assert_eq!(
+            carried.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "plane には何も渡らない"
         );
     }
 }
