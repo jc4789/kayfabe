@@ -9,6 +9,7 @@
 // individual files there carry their own copyright years. The upstream notice:
 //
 // Copyright (c) 2021 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// Copyright (c) Nocturne contributors.
 //
 // Permission is hereby granted, free of charge, to any person obtaining a
 // copy of this software and associated documentation files (the "Software"),
