@@ -55,6 +55,28 @@ pub fn tmds_max_khz(t: &ClassTable) -> Result<u32, Missing> {
         .ok_or_else(|| Missing("TMDS_MAX kHz overflow".into()))
 }
 
+/// 頁が全部の head に書く `PCLK_MAX` の値（v05_01 の `NV_PDISP_FE_SW_HEAD_CLK_CAP_PCLK_MAX_INIT`。
+/// NVKMS の `NVC373_HEAD_CLK_CAP` の代わりの定義が指す値、`nvkms-evo3.c:5242-5246`）。
+///
+/// # Errors
+/// 表に値が無い時と、32 ビットに収まらない時の [`Missing`]。
+pub fn head_pclk_max_field(rt: &crate::regs::RegTable) -> Result<u32, Missing> {
+    let v = rt
+        .v_in("v05_01", "NV_PDISP_FE_SW_HEAD_CLK_CAP_PCLK_MAX_INIT")
+        .ok_or_else(|| Missing("v05_01 NV_PDISP_FE_SW_HEAD_CLK_CAP_PCLK_MAX_INIT".into()))?;
+    u32::try_from(v).map_err(|_| Missing("PCLK_MAX_INIT".into()))
+}
+
+/// 同じ値の kHz。NVKMS は `maxPClkKHz = PCLK_MAX * 10000` と読む（`nvkms-evo3.c:5257-5259`）。
+///
+/// # Errors
+/// 表に値が無い時と、積が桁あふれする時の [`Missing`]。
+pub fn head_pclk_max_khz(rt: &crate::regs::RegTable) -> Result<u32, Missing> {
+    head_pclk_max_field(rt)?
+        .checked_mul(10_000)
+        .ok_or_else(|| Missing("PCLK_MAX kHz overflow".into()))
+}
+
 /// ★ The page: `(byte offset within the page, value)` for every non-zero word, and its BAR0 base.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapsPage {
@@ -626,9 +648,7 @@ pub fn page(
     let pmax = rt
         .f_in("v05_01", "NV_PDISP_FE_SW_HEAD_CLK_CAP_PCLK_MAX")
         .ok_or_else(|| m("…HEAD_CLK_CAP_PCLK_MAX".into()))?;
-    let pinit = rt
-        .v_in("v05_01", "NV_PDISP_FE_SW_HEAD_CLK_CAP_PCLK_MAX_INIT")
-        .ok_or_else(|| m("…PCLK_MAX_INIT".into()))?;
+    let pinit = head_pclk_max_field(rt)?;
     let pmax = (
         u8::try_from(pmax.0).map_err(|_| m("PCLK_MAX hi".into()))?,
         u8::try_from(pmax.1).map_err(|_| m("PCLK_MAX lo".into()))?,
@@ -639,11 +659,7 @@ pub fn page(
             .checked_sub(lo)
             .filter(|r| *r < PAGE as u64)
             .ok_or_else(|| m(format!("HEAD_CLK_CAP({h}) {off:#x} is outside the page")))?;
-        set(
-            rel as u32,
-            pmax,
-            u32::try_from(pinit).map_err(|_| m("PCLK_MAX_INIT".into()))?,
-        );
+        set(rel as u32, pmax, pinit);
     }
     // windows: the CSC stages NVKMS programs
     for i in 0..windows {

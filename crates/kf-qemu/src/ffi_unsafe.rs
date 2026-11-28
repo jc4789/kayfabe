@@ -73,7 +73,9 @@ use std::os::unix::ffi::OsStrExt as _;
 /// [`kf3_device_reset_wait`] (the `exit` phase's bounded wait) joins.
 /// 30 (2026-10-15, `claude/perf-fix-20261015`, `docs/design/V3_WINDOWS_PERF_20261015.md`): `kf3_realize` gains
 /// `user_view_keep` (the `user-view-keep` property; 0 = the default, 16) after `channel_budget`.
-pub const KF3_ABI: u32 = 30;
+/// 31（2026-11-27）：`kf3_realize` は `user_view_keep` の後に `xres`・`yres`（`xres`・`yres`
+/// プロパティ、仮想モニターの優先モードの大きさ。0 は未設定で 1920x1080）を受ける。
+pub const KF3_ABI: u32 = 31;
 
 /// The PCI identity the C device presents.
 #[repr(C)]
@@ -160,6 +162,8 @@ pub unsafe extern "C" fn kf3_realize(
     pci_devfn: u32,
     channel_budget: u32,
     user_view_keep: u32,
+    xres: u32,
+    yres: u32,
     out: *mut *mut c_void,
     err: *mut c_char,
     err_len: usize,
@@ -197,6 +201,8 @@ pub unsafe extern "C" fn kf3_realize(
         display_broker: vram.is_some(),
         display_broker_vram: vram.unwrap_or_default(),
         display_max_fps,
+        xres,
+        yres,
         gop_efi,
         gpu_uuid,
         vm_id,

@@ -22,6 +22,8 @@ fn config(gpu_uuid: Option<&str>, vm_id: Option<&str>, devfn: u32) -> Config {
         gop: false,
         gop_efi: None,
         display_max_fps: 0,
+        xres: 0,
+        yres: 0,
         gpu_uuid: gpu_uuid.map(str::to_owned),
         vm_id: vm_id.map(str::to_owned),
         pci_devfn: devfn,

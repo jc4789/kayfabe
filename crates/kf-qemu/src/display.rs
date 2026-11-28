@@ -2122,9 +2122,10 @@ impl DisplayPlane {
         store_fd: i32,
         store_bytes: u64,
         broker: Option<BrokerVram>,
-        max_fps: u32,
+        monitor: kf_disp::edid::MonitorConfig,
     ) -> Result<DisplayPlane, String> {
-        kf_disp::pace::check(true, max_fps)?;
+        monitor.check(true)?;
+        let max_fps = monitor.max_fps;
         let version = table.driver_version().to_string();
         let regs = Regs::for_ip(&version, row.ip_version).ok_or_else(|| {
             format!(
@@ -2226,20 +2227,25 @@ impl DisplayPlane {
             .zip(t.notifier_value("__0_STATUS_BEGUN"))
             .map(|(fld, v)| kf_disp::class::put(0, fld, v))
             .ok_or("display=on: NV_DISP_NOTIFIER__0_STATUS_BEGUN is not derived")?;
-        let model = kf_rm::display::model_for(table, row, max_fps).ok_or_else(|| {
-            format!("display=on: no derived display layouts for driver {version}")
-        })?;
+        let model = kf_rm::display::model_for(table, row, &monitor)
+            .map_err(|e| format!("display=on: {e}"))?;
         // ★ §8.16: what the guest is told the monitor is — graded from the log alone
         if let Some(m) = model.connectors.first().map(|c| &c.monitor) {
             eprintln!(
                 "kf3: display: monitor {}x{} at {} mHz, range max {} Hz, EDID fnv1a64={:016x} \
-                 (display-max-fps {})",
+                 (display-max-fps {})；xres {}・yres {}、pixel clock {} kHz、接続口は TMDS の {:?} \
+                 link で上限 {} kHz",
                 m.preferred.h_active,
                 m.preferred.v_active,
                 m.preferred.refresh_mhz(),
                 m.cap_hz,
                 m.edid_fnv().unwrap_or(0),
-                max_fps
+                max_fps,
+                monitor.xres,
+                monitor.yres,
+                m.preferred.pixel_khz,
+                model.link,
+                m.max_pixel_khz
             );
         }
         let ports = model.ports.clone();
@@ -4068,10 +4074,8 @@ impl Device {
             req as u32,
         );
         let changed = dp.model.lock().ok().and_then(|mut g| {
-            let max = g
-                .connectors
-                .first()
-                .map_or(165_000, |c| c.monitor.max_pixel_khz);
+            // 接続口の上限は realize で版の表から決めた値（connector が無ければ set_monitor も無い）
+            let max = g.connectors.first()?.monitor.max_pixel_khz;
             // ★ §8.16: the preferred rate is the host's, under the cap; the cap never moves
             let m = kf_disp::edid::Monitor::for_window(w, h, mhz, max, dp.max_fps);
             let (mw, mh) = (m.preferred.h_active, m.preferred.v_active);

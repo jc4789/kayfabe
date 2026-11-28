@@ -11,6 +11,10 @@
 /// Bytes in the EDID base block.
 pub const EDID_BLOCK: usize = 128;
 
+/// detailed timing descriptor が表せる pixel clock の上限（kHz）。E-EDID A.2 §3.10.2 の表 3.21：
+/// 2 バイトに 10 kHz 単位で書き、範囲は 10 kHz から 655.35 MHz。
+pub const DTD_MAX_PIXEL_KHZ: u32 = 0xffff * 10;
+
 /// One display timing, in pixels / lines and kHz of pixel clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Timing {
@@ -110,7 +114,7 @@ impl Timing {
             ((f64::from(hz) * f64::from(v_total) * f64::from(h_total) / 1000.0 / CLOCK_STEP_KHZ)
                 .floor()
                 * CLOCK_STEP_KHZ) as u32;
-        if pixel_khz / 10 > 0xffff {
+        if pixel_khz > DTD_MAX_PIXEL_KHZ {
             return None;
         }
         Some(Timing {
@@ -151,74 +155,172 @@ pub struct Monitor {
     pub name: String,
     /// Serial number (distinguishes several heads' monitors).
     pub serial: u32,
-    /// Upper bound on the pixel clock NVKMS may validate against this monitor, kHz.
+    /// 接続口の pixel clock の上限（kHz、[`crate::connector::ConnectorCaps::max_pixel_khz`]）。
+    /// `GET_PCLK_LIMIT` の答えと EDID の range limits になり、優先モードはこれを超えない。
     pub max_pixel_khz: u32,
     /// ★ `display-max-fps` (`crate::pace`): the cap, in Hz — the range-limits descriptor's maximum
     /// vertical rate (75 unset, D5: today's byte), and below 60 no 60 Hz mode is listed at all.
     pub cap_hz: u32,
 }
 
-impl Monitor {
-    /// The default virtual monitor: 1920×1080@60 on DVI, "kayfabe".
+/// ★ QEMU のデバイスのプロパティで決まる仮想モニターの設定。どれも 0 が未設定。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MonitorConfig {
+    /// `display-max-fps`（Hz、[`crate::pace`]）。
+    pub max_fps: u32,
+    /// `xres`：優先モードの幅。`yres` と組で与える。未設定は [`DEFAULT_SIZE`] の幅。
+    pub xres: u32,
+    /// `yres`：優先モードの高さ。
+    pub yres: u32,
+}
+
+/// `xres`・`yres` を与えない時のモニターの大きさ。
+pub const DEFAULT_SIZE: (u32, u32) = (1920, 1080);
+
+impl MonitorConfig {
+    /// 優先モードの大きさ：`xres`・`yres`、未設定なら [`DEFAULT_SIZE`]。
     #[must_use]
-    pub fn default_1080p() -> Monitor {
-        Monitor {
-            preferred: Timing::cea_1080p60(),
+    pub fn size(&self) -> (u32, u32) {
+        if (self.xres, self.yres) == (0, 0) {
+            DEFAULT_SIZE
+        } else {
+            (self.xres, self.yres)
+        }
+    }
+
+    /// ★ 接続口の上限に依らない断り。realize が何かを開く前に呼ぶ。`display` は `display=on` か。
+    /// `display-max-fps` は [`crate::pace::check`] が断る。`xres`・`yres` は、片方だけの時、
+    /// `display=on` が無い時、幅が 8 の倍数でない時（CVT の文字セルは 8 画素で、`Timing::cvt_rb` は
+    /// 幅を 8 の倍数に切り下げる。指定と違う大きさを黙って出さない）、その大きさの CVT reduced
+    /// blanking のタイミングが作れない時（detailed timing descriptor の 12 ビットの画素数を超える時など）、
+    /// 画素数がコンソールの受ける最大のフレーム（[`crate::scanout::MAX_PIXELS`]）を超える時に断る。
+    ///
+    /// # Errors
+    /// 断りの理由。プロパティの名前を含む。
+    pub fn check(&self, display: bool) -> Result<(), String> {
+        crate::pace::check(display, self.max_fps)?;
+        let (x, y) = (self.xres, self.yres);
+        if (x, y) == (0, 0) {
+            return Ok(());
+        }
+        if x == 0 || y == 0 {
+            return Err(format!(
+                "xres={x} yres={y}：二つとも与えるか、二つとも与えない（0 は未設定で {}x{}）",
+                DEFAULT_SIZE.0, DEFAULT_SIZE.1
+            ));
+        }
+        if !display {
+            return Err(format!(
+                "xres={x} yres={y} には display=on が要る（仮想モニターの優先モードの大きさ）"
+            ));
+        }
+        if x % 8 != 0 {
+            return Err(format!(
+                "xres={x} が 8 の倍数でない：CVT reduced blanking のモードの幅は 8 画素の文字セルの \
+                 整数倍で、{x} は {} になる",
+                x & !7
+            ));
+        }
+        if u64::from(x) * u64::from(y) > crate::scanout::MAX_PIXELS {
+            return Err(format!(
+                "xres={x} yres={y}：画素数が、コンソールが受ける最大のフレーム \
+                 （kf_disp::scanout::MAX_PIXELS = {} 画素、3840x2160）を超える",
+                crate::scanout::MAX_PIXELS
+            ));
+        }
+        let hz = crate::pace::preferred_hz(self.max_fps, 0).min(60);
+        if timing_at(x, y, hz).is_none() {
+            return Err(format!(
+                "xres={x} yres={y}：この大きさの CVT reduced blanking のモードは、EDID の detailed \
+                 timing descriptor で表せない（画素数は 12 ビット、pixel clock は {DTD_MAX_PIXEL_KHZ} kHz まで）"
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// `w` x `h` の `hz` Hz のタイミング：1920x1080@60 は CEA のモード、それ以外は CVT reduced blanking。
+fn timing_at(w: u32, h: u32, hz: u32) -> Option<Timing> {
+    if (w & !7, h, hz) == (1920, 1080, 60) {
+        Some(Timing::cea_1080p60())
+    } else {
+        Timing::cvt_rb(w, h, hz)
+    }
+}
+
+/// ★ 60 Hz を超える目標 `target` で、`w` x `h` が `max_pixel_khz` に収まる最も高い rate（`target` から
+/// 61 まで）のタイミング。収まる rate が無ければ `None`。
+fn fastest_fit(w: u32, h: u32, target: u32, max_pixel_khz: u32) -> Option<Timing> {
+    (61..=target)
+        .rev()
+        .find_map(|hz| timing_at(w, h, hz).filter(|t| t.pixel_khz <= max_pixel_khz))
+}
+
+impl Monitor {
+    /// ★ プロパティ（`display-max-fps`・`xres`・`yres`）と接続口の申告から作るモニター。表示モデルと
+    /// GOP の `BootPlan` の両方がこれを読む。大きさは指定どおりで、縮めない。rate は
+    /// [`crate::pace::preferred_hz`]（未設定なら 60、上限を超えない）で、60 を超える目標では、大きさが
+    /// 接続口に収まる最も高い rate を取る（[`Monitor::for_window`] と同じ規則）。
+    ///
+    /// # Errors
+    /// [`MonitorConfig::check`] の断りと、60 Hz（上限が 60 未満ならその rate）でも優先モードの pixel
+    /// clock が接続口の上限を超える時。
+    pub fn configured(
+        cfg: &MonitorConfig,
+        caps: &crate::connector::ConnectorCaps,
+    ) -> Result<Monitor, String> {
+        cfg.check(true)?;
+        let (w, h) = cfg.size();
+        let target = crate::pace::preferred_hz(cfg.max_fps, 0);
+        let slow = target.min(60);
+        let timing = match fastest_fit(w, h, target, caps.max_pixel_khz) {
+            Some(t) => t,
+            None => {
+                let t = timing_at(w, h, slow).ok_or_else(|| {
+                    format!("xres={w} yres={h}：{slow} Hz のタイミングが作れない")
+                })?;
+                if t.pixel_khz > caps.max_pixel_khz {
+                    return Err(format!(
+                        "xres={w} yres={h}：{slow} Hz のモードの pixel clock {} kHz が、接続口の上限 \
+                         {} kHz（TMDS の link は {:?}）を超える",
+                        t.pixel_khz, caps.max_pixel_khz, caps.link
+                    ));
+                }
+                t
+            }
+        };
+        Ok(Monitor {
+            preferred: timing,
             interface: Interface::Dvi,
             name: "kayfabe".to_string(),
             serial: 1,
-            max_pixel_khz: 165_000,
-            cap_hz: crate::pace::UNSET_CAP_HZ,
-        }
-    }
-
-    /// ★ The monitor for the `display-max-fps` property `cfg_hz` (0 unset): unset, exactly
-    /// [`Monitor::default_1080p`] (D5 — the EDID is byte-identical to the one before the property);
-    /// set, a 1920x1080 window at that rate ([`Monitor::for_window`]) whose EDID caps at it.
-    #[must_use]
-    pub fn configured(cfg_hz: u32) -> Monitor {
-        if cfg_hz == 0 {
-            Monitor::default_1080p()
-        } else {
-            Monitor::for_window(1920, 1080, 0, 165_000, cfg_hz)
-        }
+            max_pixel_khz: caps.max_pixel_khz,
+            cap_hz: crate::pace::cap_hz(cfg.max_fps),
+        })
     }
 
     /// ★ Display step 3c: the monitor for a host window of `w` x `h` at `mhz` millihertz (0:
-    /// unknown) behind a connector whose pixel clock is limited to `max_pixel_khz` (`PCLK_LIMIT`;
-    /// DVI single-link is 165 000), under the `display-max-fps` property `cfg_hz` (0 unset). The
-    /// size is clamped to 640..=3840 x 480..=2160; the refresh is [`crate::pace::preferred_hz`]
-    /// (60 with neither, never above the cap); 1920x1080@60 is the CEA mode, anything else CVT
-    /// reduced blanking.
+    /// unknown) behind a connector whose pixel clock is limited to `max_pixel_khz`
+    /// ([`crate::connector::ConnectorCaps::max_pixel_khz`]), under the `display-max-fps` property
+    /// `cfg_hz` (0 unset). The size is clamped to 640..=3840 x 480..=2160; the refresh is
+    /// [`crate::pace::preferred_hz`] (60 with neither, never above the cap); 1920x1080@60 is the CEA
+    /// mode, anything else CVT reduced blanking.
     ///
-    /// ★ ABOVE 60 Hz THE RATE YIELDS, NOT THE SIZE (2026-10-04, `display-max-fps`): the highest
-    /// rate from the target down to 61 at which the requested size fits the clock is taken (1080p
-    /// tops out at 71 Hz, 164 750 kHz). Only when none fits does today's rule run — at 60 Hz, a
-    /// size whose clock exceeds the limit is scaled down at the SAME aspect ratio until it fits
-    /// (the broker scales the rest). ⊘ Before, a 72–75 Hz host window became a 1800x1012 monitor.
-    /// At 60 Hz and below the sizes are exactly the old rule's. The EDID carries 1920x1080@60 as
-    /// its second mode when the cap allows 60.
+    /// ★ 60 Hz を超える目標では、大きさでなく rate を下げる：目標から 61 までで、その大きさが上限に
+    /// 収まる最も高い rate を取る（single link の 165 MHz の下では、1080p は 71 Hz・164 750 kHz まで）。
+    /// 収まる rate が無い時だけ、60 Hz で、上限に収まるまで縦横比を保って縮める（残りは broker が拡大
+    /// 縮小する）。上限が 60 を許す時、EDID の 2 つ目のモードは 1920x1080@60。
     #[must_use]
     pub fn for_window(w: u32, h: u32, mhz: u32, max_pixel_khz: u32, cfg_hz: u32) -> Monitor {
         let target = crate::pace::preferred_hz(cfg_hz, mhz);
         let (w, h) = (w.clamp(640, 3840), h.clamp(480, 2160));
-        let at = |w: u32, h: u32, hz: u32| {
-            if (w & !7, h, hz) == (1920, 1080, 60) {
-                Some(Timing::cea_1080p60())
-            } else {
-                Timing::cvt_rb(w, h, hz)
-            }
-        };
-        let fast = (61..=target)
-            .rev()
-            .find_map(|hz| at(w, h, hz).filter(|t| t.pixel_khz <= max_pixel_khz));
-        let timing = match fast {
+        let timing = match fastest_fit(w, h, target, max_pixel_khz) {
             Some(t) => t,
             None => {
                 let hz = target.min(60);
                 let (mut w, mut h) = (w, h);
                 loop {
-                    match at(w, h, hz) {
+                    match timing_at(w, h, hz) {
                         Some(t) if t.pixel_khz <= max_pixel_khz || w <= 640 || h <= 480 => break t,
                         _ => {
                             // 15/16 per step keeps the aspect ratio within a pixel
@@ -239,10 +341,9 @@ impl Monitor {
         }
     }
 
-    /// ★ `display-max-fps` (§8.16): the FNV-1a 64 of [`Monitor::edid`] — logged at realize and at
-    /// every re-author, so a box run can grade "the unset EDID is byte-identical" from the log alone
-    /// (`0xc9dc_bb39_4c28_b1c7` is `default_1080p`'s, pinned by a test). `None` when no EDID can be
-    /// authored.
+    /// ★ [`Monitor::edid`] の FNV-1a 64。realize とモニターを作り直すたびにログに出し、ゲストに渡した
+    /// EDID をログだけで判定できるようにする（プロパティを与えない時は `0xf54c_d5f0_1829_32f9`。試験で
+    /// 固定してある）。EDID が作れない時は `None`。
     #[must_use]
     pub fn edid_fnv(&self) -> Option<u64> {
         self.edid().ok().map(|e| {
@@ -275,11 +376,11 @@ impl Monitor {
             Interface::DisplayPort => 0x5,
         };
         e[20] = 0x80 | (0b010 << 4) | iface; // digital, 8 bpc
-        // physical size from a 96-DPI assumption (cm), clamped to a byte
-        e[21] =
-            u8::try_from((self.preferred.h_active * 254 / 960).clamp(1, 255)).unwrap_or(255) / 10;
-        e[22] =
-            u8::try_from((self.preferred.v_active * 254 / 960).clamp(1, 255)).unwrap_or(255) / 10;
+        // 画面の大きさ（cm）：96 DPI と見なした寸法を、cm の最も近い整数に丸めてから 1..=255 に切る
+        // （E-EDID A.2 §3.6.2 の表 3.12：1 cm から 255 cm、最も近い cm に丸める）
+        let cm = |px: u32| u8::try_from(((px * 254 + 4800) / 9600).clamp(1, 255)).unwrap_or(255);
+        e[21] = cm(self.preferred.h_active);
+        e[22] = cm(self.preferred.v_active);
         e[23] = 120; // gamma 2.2
         e[24] = 0x06; // RGB 4:4:4; sRGB default; preferred timing is native
         // sRGB chromaticity (E-EDID 1.4 §3.7, the standard sRGB encoding)
@@ -338,7 +439,7 @@ fn dtd(t: &Timing) -> Result<[u8; 18], String> {
     let h_blank = t.h_front + t.h_sync + t.h_back;
     let v_blank = t.v_front + t.v_sync + t.v_back;
     let fits = clk > 0
-        && clk <= 0xffff
+        && clk <= DTD_MAX_PIXEL_KHZ / 10
         && t.h_active <= 0xfff
         && h_blank <= 0xfff
         && t.v_active <= 0xfff
@@ -379,15 +480,53 @@ fn dtd(t: &Timing) -> Result<[u8; 18], String> {
     Ok(d)
 }
 
+/// 試験用：表のある版（615.78.08）の接続口で、プロパティを与えないモニター。
+#[cfg(test)]
+pub(crate) fn default_monitor() -> Monitor {
+    let caps = crate::connector::ConnectorCaps::for_version("615.78.08").expect("caps");
+    Monitor::configured(&MonitorConfig::default(), &caps).expect("default monitor")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::connector::{ConnectorCaps, NVKMS_TMDS_SINGLE_LINK_MAX_KHZ, TmdsLink};
+
+    /// 表のある版の接続口（dual link）。
+    fn dual() -> ConnectorCaps {
+        let c = ConnectorCaps::for_version("615.78.08").expect("caps");
+        assert_eq!(c.link, TmdsLink::Dual);
+        c
+    }
+
+    /// single link の接続口（表から dual の定数が引けない版の答え）。
+    fn single() -> ConnectorCaps {
+        ConnectorCaps::from_facts(TmdsLink::Single, 1_190_000, 600_000)
+    }
+
+    fn sized(xres: u32, yres: u32, max_fps: u32) -> MonitorConfig {
+        MonitorConfig {
+            max_fps,
+            xres,
+            yres,
+        }
+    }
+
+    /// detailed timing descriptor の (幅, 高さ, pixel clock kHz, 横 mm, 縦 mm)。
+    fn decode(d: &[u8]) -> (u32, u32, u32, u32, u32) {
+        let clk = u32::from(u16::from_le_bytes([d[0], d[1]])) * 10;
+        let ha = u32::from(d[2]) | (u32::from(d[4] >> 4) << 8);
+        let va = u32::from(d[5]) | (u32::from(d[7] >> 4) << 8);
+        let hmm = u32::from(d[12]) | (u32::from(d[14] >> 4) << 8);
+        let vmm = u32::from(d[13]) | (u32::from(d[14] & 0xf) << 8);
+        (ha, va, clk, hmm, vmm)
+    }
 
     /// ★ The default EDID is a valid 1.4 base block: header, checksum, the preferred timing decodes
     /// back to CEA 1080p60, and the refresh the vblank timer will use is 60 Hz.
     #[test]
     fn the_default_edid_is_valid_and_its_preferred_timing_round_trips() {
-        let m = Monitor::default_1080p();
+        let m = default_monitor();
         let e = m.edid().expect("edid");
         assert_eq!(&e[0..8], &[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
         assert_eq!(e.iter().fold(0u8, |a, b| a.wrapping_add(*b)), 0, "checksum");
@@ -421,14 +560,22 @@ mod tests {
         }
         assert!(Timing::cvt_rb(8192, 8192, 60).is_none());
         assert!(Timing::cvt_rb(1920, 1080, 500).is_none());
+        // 2560x1440@60 の reduced blanking：h 計 2720、v 計 1481、241.5 MHz
+        let t = Timing::cvt_rb(2560, 1440, 60).unwrap();
+        assert_eq!(
+            (t.h_total(), t.v_total(), t.pixel_khz),
+            (2720, 1481, 241_500)
+        );
     }
 
     /// ★ 3c: a window becomes a monitor — clamped, CVT-RB (or CEA at 1080p60), fitted under the
-    /// connector's 165 MHz at the same aspect ratio, with 1080p60 as the second mode and a valid
-    /// checksum.
+    /// connector's limit at the same aspect ratio, with 1080p60 as the second mode and a valid
+    /// checksum. single link の上限の下では 2560x1440 は縮み、dual link の上限の下では縮まない。
     #[test]
     fn a_window_becomes_a_monitor_fitted_under_the_connector() {
-        let m = Monitor::for_window(1600, 900, 0, 165_000, 0);
+        let one = single().max_pixel_khz;
+        let two = dual().max_pixel_khz;
+        let m = Monitor::for_window(1600, 900, 0, one, 0);
         assert_eq!((m.preferred.h_active, m.preferred.v_active), (1600, 900));
         assert!((59_000..=61_000).contains(&m.preferred.refresh_mhz()));
         let e = m.edid().unwrap();
@@ -439,77 +586,167 @@ mod tests {
             "the second DTD is CEA 1080p60"
         );
         assert_eq!(
-            Monitor::for_window(1920, 1080, 60_000, 165_000, 0).preferred,
+            Monitor::for_window(1920, 1080, 60_000, one, 0).preferred,
             Timing::cea_1080p60()
         );
-        let d = Monitor::for_window(1920, 1080, 60_000, 165_000, 0)
+        let d = Monitor::for_window(1920, 1080, 60_000, one, 0)
             .edid()
             .unwrap();
         assert_eq!(d[111], 0x10, "1080p60 preferred: no duplicate second DTD");
         // too small and too large are clamped; the refresh is clamped to the EDID's range
-        let s = Monitor::for_window(100, 100, 240_000, 165_000, 0);
+        let s = Monitor::for_window(100, 100, 240_000, one, 0);
         assert_eq!((s.preferred.h_active, s.preferred.v_active), (640, 480));
         assert!(s.preferred.refresh_mhz() <= 76_000);
-        // 2560x1440 does not fit 165 MHz: scaled down at 16:9 until it does
-        let b = Monitor::for_window(2560, 1440, 60_000, 165_000, 0);
-        assert!(b.preferred.pixel_khz <= 165_000, "{:?}", b.preferred);
+        // single link: 2560x1440 does not fit 165 MHz — scaled down at 16:9 until it does
+        let b = Monitor::for_window(2560, 1440, 60_000, one, 0);
+        assert!(b.preferred.pixel_khz <= one, "{:?}", b.preferred);
         let (w, h) = (b.preferred.h_active, b.preferred.v_active);
         assert!(w < 2560 && h < 1440);
         let aspect = f64::from(w) / f64::from(h);
         assert!((aspect - 16.0 / 9.0).abs() < 0.02, "{w}x{h}");
         assert!(b.edid().is_ok());
+        // dual link: 2560x1440 も 3840x2160 も 60 Hz でそのまま
+        for (w, h) in [(2560, 1440), (3840, 2160)] {
+            let m = Monitor::for_window(w, h, 60_000, two, 0);
+            assert_eq!((m.preferred.h_active, m.preferred.v_active), (w, h));
+            assert!((59_000..=61_000).contains(&m.preferred.refresh_mhz()));
+            assert_eq!(m.max_pixel_khz, two);
+            assert!(m.edid().is_ok());
+        }
     }
 
-    /// FNV-1a 64 of an EDID (the fingerprint the golden table below pins).
+    /// FNV-1a 64 of an EDID (the fingerprint the golden block below pins).
     fn fnv(e: &[u8]) -> u64 {
         e.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| {
             (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
         })
     }
 
-    /// ★ D5: with `display-max-fps` unset the EDID is BYTE-IDENTICAL to the one authored before the
-    /// property existed — the golden array was printed by `Monitor::default_1080p().edid()` at
-    /// `82f98f42` (v3-broker), the commit `v3-maxfps` was cut from — and so is every 3c window at 60
-    /// Hz and below. (Mutations: a range maximum written as the preferred rate or 60, the 60 Hz
-    /// extras gated on the preferred mode instead of the cap.)
+    /// ★ プロパティを与えない時の EDID のバイト列。21・22 バイト目は 51 cm・29 cm（1920x1080 を 96 DPI
+    /// と見なした寸法を cm に丸めた値）、81 バイト目は range limits の最大 pixel clock の 66（660 MHz：
+    /// 接続口の上限 655 350 kHz を 10 MHz 単位に切り上げた値）。`xres=1920,yres=1080` も同じモニター。
     #[test]
-    fn the_unset_edid_is_byte_identical() {
+    fn the_default_edid_is_the_golden_block() {
         const GOLDEN: [u8; EDID_BLOCK] = [
             0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x2c, 0xc2, 0x01, 0x00, 0x01, 0x00,
-            0x00, 0x00, 0x27, 0x24, 0x01, 0x04, 0xa1, 0x19, 0x19, 0x78, 0x06, 0xee, 0x91, 0xa3,
+            0x00, 0x00, 0x27, 0x24, 0x01, 0x04, 0xa1, 0x33, 0x1d, 0x78, 0x06, 0xee, 0x91, 0xa3,
             0x54, 0x4c, 0x99, 0x26, 0x0f, 0x50, 0x54, 0x21, 0x08, 0x00, 0x81, 0x80, 0xa9, 0xc0,
             0xb3, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x02, 0x3a,
             0x80, 0x18, 0x71, 0x38, 0x2d, 0x40, 0x58, 0x2c, 0x45, 0x00, 0xfc, 0x1d, 0x11, 0x00,
-            0x00, 0x1e, 0x00, 0x00, 0x00, 0xfd, 0x00, 0x18, 0x4b, 0x0f, 0xa0, 0x11, 0x00, 0x0a,
+            0x00, 0x1e, 0x00, 0x00, 0x00, 0xfd, 0x00, 0x18, 0x4b, 0x0f, 0xa0, 0x42, 0x00, 0x0a,
             0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x00, 0x00, 0x00, 0xfc, 0x00, 0x6b, 0x61, 0x79,
             0x66, 0x61, 0x62, 0x65, 0x0a, 0x20, 0x20, 0x20, 0x20, 0x20, 0x00, 0x00, 0x00, 0x10,
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x83,
+            0x00, 0x34,
         ];
-        assert_eq!(Monitor::default_1080p().edid().unwrap(), GOLDEN);
-        assert_eq!(fnv(&GOLDEN), 0xc9dc_bb39_4c28_b1c7);
+        let m = default_monitor();
+        assert_eq!(m.preferred, Timing::cea_1080p60());
+        assert_eq!(m.cap_hz, crate::pace::UNSET_CAP_HZ);
+        assert_eq!(m.max_pixel_khz, 655_350);
+        assert_eq!(m.edid().unwrap(), GOLDEN);
+        assert_eq!(fnv(&GOLDEN), 0xf54c_d5f0_1829_32f9);
+        assert_eq!(m.edid_fnv(), Some(fnv(&GOLDEN)), "the logged value");
         assert_eq!(
-            Monitor::default_1080p().edid_fnv(),
-            Some(fnv(&GOLDEN)),
-            "the logged value"
+            Monitor::configured(&sized(1920, 1080, 0), &dual()).unwrap(),
+            m,
+            "xres=1920,yres=1080 is the default monitor"
         );
-        assert_eq!(Monitor::configured(0).edid().unwrap(), GOLDEN);
-        assert_eq!(Monitor::configured(0), Monitor::default_1080p());
-        // (w, h, mHz, FNV-1a 64 of the EDID `Monitor::for_window` authored at 82f98f42)
-        for (w, h, mhz, old) in [
-            (1600, 900, 0, 0x8c18_c535_f16f_a497_u64),
-            (1920, 1080, 60000, 0xc9dc_bb39_4c28_b1c7),
-            (1920, 1080, 50000, 0x2768_ab22_3ba3_c9e1),
-            (2560, 1440, 60000, 0x4791_bf0b_dcef_38c3),
-            (2560, 1440, 30000, 0xcbd7_3c1e_83e7_7bb3),
-            (1024, 695, 60000, 0x1499_385d_0eff_6d99),
-            (1366, 768, 59940, 0x843f_aee7_a215_aed3),
-            (3840, 2160, 24000, 0xab6c_aa01_3781_babd),
-            (800, 600, 48000, 0x649a_cfbc_73d0_7131),
+        // 表のある全部の版で同じモニター
+        for v in [
+            "580.65.06",
+            "580.94.02",
+            "580.159.04",
+            "590.48.01",
+            "595.91.07",
         ] {
-            let e = Monitor::for_window(w, h, mhz, 165_000, 0).edid().unwrap();
-            assert_eq!(fnv(&e), old, "{w}x{h} at {mhz} mHz");
+            let c = ConnectorCaps::for_version(v).unwrap();
+            assert_eq!(
+                Monitor::configured(&MonitorConfig::default(), &c).unwrap(),
+                m,
+                "{v}"
+            );
         }
+    }
+
+    /// ★ `xres=2560,yres=1440`：優先モードは 2560x1440@60 の CVT reduced blanking（241.5 MHz）で、
+    /// dual link の接続口の上限に収まる。EDID の DTD・画面の大きさ・range limits・2 つ目のモード
+    /// （CEA 1080p60）を読み戻す。
+    #[test]
+    fn a_2560x1440_monitor_is_authored_at_60hz_on_the_dual_link() {
+        let m = Monitor::configured(&sized(2560, 1440, 0), &dual()).unwrap();
+        assert_eq!(m.preferred, Timing::cvt_rb(2560, 1440, 60).unwrap());
+        assert_eq!(m.preferred.pixel_khz, 241_500);
+        assert!((59_000..=61_000).contains(&m.preferred.refresh_mhz()));
+        assert_eq!(m.cap_hz, crate::pace::UNSET_CAP_HZ);
+        let e = m.edid().unwrap();
+        assert_eq!(e.iter().fold(0u8, |a, b| a.wrapping_add(*b)), 0, "checksum");
+        assert_eq!(decode(&e[54..72]), (2560, 1440, 241_500, 677, 381));
+        assert_eq!((e[21], e[22]), (68, 38), "cm");
+        assert_eq!(&e[75..79], &[0xfd, 0, 24, 75], "range limits: 24..75 Hz");
+        assert_eq!(e[81], 66, "range limits: 660 MHz");
+        assert_eq!(
+            decode(&e[108..126]),
+            (1920, 1080, 148_500, 508, 285),
+            "second DTD: CEA 1080p60"
+        );
+        // single link の接続口では断る（縮めない）
+        let err = Monitor::configured(&sized(2560, 1440, 0), &single()).unwrap_err();
+        assert!(
+            err.contains("xres=2560 yres=1440") && err.contains("241500") && err.contains("165000"),
+            "{err}"
+        );
+        // 上限 75 Hz では、収まる最も高い rate（75 Hz）
+        let f = Monitor::configured(&sized(2560, 1440, 75), &dual()).unwrap();
+        assert_eq!((f.preferred.h_active, f.preferred.v_active), (2560, 1440));
+        assert!(
+            (74_000..=75_000).contains(&f.preferred.refresh_mhz()),
+            "{:?}",
+            f.preferred
+        );
+        assert_eq!(f.edid().unwrap()[78], 75);
+    }
+
+    /// ★ 受けられない値は名前を付けて断る：片方だけ、`display=on` なし、8 の倍数でない幅、DTD で
+    /// 表せない大きさ。二つとも 0 と、二つとも与えた範囲内の値は通る。
+    #[test]
+    fn the_size_properties_are_refused_by_name() {
+        for (x, y, display, word) in [
+            (2560, 0, true, "二つとも与えるか"),
+            (0, 1440, true, "二つとも与えるか"),
+            (2560, 1440, false, "display=on"),
+            (1366, 768, true, "8 の倍数でない"),
+            (4096, 1024, true, "detailed"),
+            (512, 4096, true, "detailed"),
+            (4096, 2160, true, "MAX_PIXELS"),
+            (3848, 2160, true, "MAX_PIXELS"),
+        ] {
+            let e = sized(x, y, 0).check(display).unwrap_err();
+            assert!(
+                e.contains(&format!("xres={x}")) && e.contains(word),
+                "{x}x{y}: {e}"
+            );
+            if display {
+                assert!(Monitor::configured(&sized(x, y, 0), &dual()).is_err());
+            }
+        }
+        for (x, y) in [(0, 0), (2560, 1440), (1280, 720), (3840, 2160), (1360, 768)] {
+            assert_eq!(sized(x, y, 0).check(true), Ok(()), "{x}x{y}");
+            let m = Monitor::configured(&sized(x, y, 0), &dual()).unwrap();
+            let want = if (x, y) == (0, 0) {
+                DEFAULT_SIZE
+            } else {
+                (x, y)
+            };
+            assert_eq!((m.preferred.h_active, m.preferred.v_active), want);
+        }
+        assert_eq!(MonitorConfig::default().check(false), Ok(()));
+        // display-max-fps の断りは pace のまま
+        assert!(
+            sized(0, 0, 30)
+                .check(false)
+                .unwrap_err()
+                .contains("display-max-fps=30")
+        );
     }
 
     /// ★ Below a 60 Hz cap NO 60 Hz mode is listed — no established timing (bytes 35-37), no
@@ -518,7 +755,7 @@ mod tests {
     /// mode the tick then runs at 30.)
     #[test]
     fn a_cap_below_60_lists_no_60hz_mode() {
-        let m = Monitor::configured(30);
+        let m = Monitor::configured(&sized(0, 0, 30), &dual()).unwrap();
         let e = m.edid().unwrap();
         assert_eq!(&e[35..38], &[0, 0, 0]);
         assert!(e[38..54].chunks(2).all(|c| c == [1, 1]), "{:?}", &e[38..54]);
@@ -534,30 +771,38 @@ mod tests {
             / u64::from(m.preferred.pixel_khz);
         assert_eq!(ns, 33_401_904);
         // at a 60 Hz cap they are all there, and the preferred mode is CEA 1080p60
-        let s = Monitor::configured(60);
+        let s = Monitor::configured(&sized(0, 0, 60), &dual()).unwrap();
         let e = s.edid().unwrap();
         assert_eq!(s.preferred, Timing::cea_1080p60());
         assert_eq!(&e[35..37], &[0x21, 0x08]);
         assert_eq!(e[78], 60);
-        let mut g = Monitor::default_1080p().edid().unwrap();
+        let mut g = default_monitor().edid().unwrap();
         g[78] = 60;
         g[127] = g[127].wrapping_add(15);
         assert_eq!(
             e, g,
             "only the range maximum and the checksum differ from the default"
         );
-        assert_eq!(Monitor::configured(50).preferred.pixel_khz, 115_000);
+        assert_eq!(
+            Monitor::configured(&sized(0, 0, 50), &dual())
+                .unwrap()
+                .preferred
+                .pixel_khz,
+            115_000
+        );
     }
 
-    /// ★ Above 60 Hz the RATE yields, never the size: 1920x1080 asked at 75 Hz is 71 Hz at
-    /// 164 750 kHz (72 would be 167 250); 2560x1440 at 75 Hz fits no rate above 60, so it shrinks
-    /// at 60 Hz exactly as before. (Mutation: the old loop gives 1800x1012 at 75 Hz.)
+    /// ★ Above 60 Hz the RATE yields, never the size: under a single link's 165 MHz, 1920x1080 asked
+    /// at 75 Hz is 71 Hz at 164 750 kHz (72 would be 167 250); 2560x1440 at 75 Hz fits no rate above
+    /// 60, so it shrinks at 60 Hz. dual link の上限の下では、1920x1080 も 2560x1440 も 75 Hz のまま。
     #[test]
     fn above_60hz_the_rate_yields_not_the_size() {
+        let one = single().max_pixel_khz;
+        assert_eq!(one, NVKMS_TMDS_SINGLE_LINK_MAX_KHZ);
         assert_eq!(Timing::cvt_rb(1920, 1080, 71).unwrap().pixel_khz, 164_750);
         assert_eq!(Timing::cvt_rb(1920, 1080, 72).unwrap().pixel_khz, 167_250);
         for (mhz, cfg) in [(75_000, 0), (144_000, 0), (0, 75), (120_000, 72)] {
-            let m = Monitor::for_window(1920, 1080, mhz, 165_000, cfg);
+            let m = Monitor::for_window(1920, 1080, mhz, one, cfg);
             assert_eq!(
                 (m.preferred.h_active, m.preferred.v_active),
                 (1920, 1080),
@@ -566,19 +811,28 @@ mod tests {
             assert_eq!(m.preferred.pixel_khz, 164_750, "{mhz} {cfg}");
             assert!((70_000..72_000).contains(&m.preferred.refresh_mhz()));
         }
-        let b = Monitor::for_window(2560, 1440, 75_000, 165_000, 0);
-        assert_eq!(b, Monitor::for_window(2560, 1440, 60_000, 165_000, 0));
+        let b = Monitor::for_window(2560, 1440, 75_000, one, 0);
+        assert_eq!(b, Monitor::for_window(2560, 1440, 60_000, one, 0));
         assert!(b.preferred.h_active < 2560);
         // a small window keeps its rate
-        let s = Monitor::for_window(1280, 720, 75_000, 165_000, 0);
+        let s = Monitor::for_window(1280, 720, 75_000, one, 0);
         assert_eq!((s.preferred.h_active, s.preferred.v_active), (1280, 720));
         assert!((74_000..76_000).contains(&s.preferred.refresh_mhz()));
+        let two = dual().max_pixel_khz;
+        for (w, h) in [(1920, 1080), (2560, 1440)] {
+            let m = Monitor::for_window(w, h, 75_000, two, 0);
+            assert_eq!((m.preferred.h_active, m.preferred.v_active), (w, h));
+            assert!(
+                (74_000..76_000).contains(&m.preferred.refresh_mhz()),
+                "{w}x{h}"
+            );
+        }
     }
 
     /// ★ Every EDID kayfabe authors honours its cap: swept over every property value and host rate
-    /// at a few sizes — the preferred mode runs at most at the cap, under the pixel clock, every DTD's
-    /// refresh is at most the cap (the 1.01 tolerance NVKMS applies is not leaned on), the range
-    /// maximum IS the cap and the checksum holds.
+    /// at a few sizes and both links — the preferred mode runs at most at the cap, under the pixel
+    /// clock, every DTD's refresh is at most the cap (the 1.01 tolerance NVKMS applies is not leaned
+    /// on), the range maximum IS the cap and the checksum holds.
     #[test]
     fn every_authored_edid_honours_its_cap() {
         let dtd_mhz = |d: &[u8]| -> Option<u64> {
@@ -594,37 +848,55 @@ mod tests {
         };
         let mut cfgs = vec![0];
         cfgs.extend(24..=75);
-        for cfg in cfgs {
-            let cap = crate::pace::cap_hz(cfg);
-            for host in [
-                0u32, 24_000, 30_000, 50_000, 59_940, 60_000, 75_000, 120_000, 240_000,
-            ] {
-                for (w, h) in [(1920, 1080), (1280, 720), (2560, 1440), (640, 480)] {
-                    let m = Monitor::for_window(w, h, host, 165_000, cfg);
-                    let e = m.edid().unwrap();
-                    let what = format!("cfg {cfg} host {host} {w}x{h}");
-                    assert_eq!(e.iter().fold(0u8, |a, b| a.wrapping_add(*b)), 0, "{what}");
-                    assert_eq!(u32::from(e[78]), cap, "{what}");
-                    assert!(m.preferred.pixel_khz <= 165_000, "{what}");
-                    // ⊘ only the HIGH end is the cap's: CVT's 250 kHz clock step puts a small mode
-                    // asked at 24 Hz below 24 (640x480 at 23.45, as before the property), and
-                    // NVKMS keeps an EDID-listed mode against its own range anyway
-                    // (`ogkm-580: nvkms-modepool.c:1472-1490`)
-                    let r = m.preferred.refresh_mhz();
-                    assert!(r > 23_000 && r <= u64::from(cap) * 1000, "{what}: {r}");
-                    for at in [54, 108] {
-                        if let Some(mhz) = dtd_mhz(&e[at..at + 18]) {
-                            assert!(
-                                mhz <= u64::from(cap) * 1000,
-                                "{what}: DTD at {at} {mhz} mHz"
-                            );
+        for limit in [single().max_pixel_khz, dual().max_pixel_khz] {
+            for &cfg in &cfgs {
+                let cap = crate::pace::cap_hz(cfg);
+                for host in [
+                    0u32, 24_000, 30_000, 50_000, 59_940, 60_000, 75_000, 120_000, 240_000,
+                ] {
+                    for (w, h) in [(1920, 1080), (1280, 720), (2560, 1440), (640, 480)] {
+                        let m = Monitor::for_window(w, h, host, limit, cfg);
+                        let e = m.edid().unwrap();
+                        let what = format!("limit {limit} cfg {cfg} host {host} {w}x{h}");
+                        assert_eq!(e.iter().fold(0u8, |a, b| a.wrapping_add(*b)), 0, "{what}");
+                        assert_eq!(u32::from(e[78]), cap, "{what}");
+                        assert!(m.preferred.pixel_khz <= limit, "{what}");
+                        // ⊘ only the HIGH end is the cap's: CVT's 250 kHz clock step puts a small
+                        // mode asked at 24 Hz below 24 (640x480 at 23.45), and NVKMS keeps an
+                        // EDID-listed mode against its own range anyway
+                        // (`ogkm-580: nvkms-modepool.c:1472-1490`)
+                        let r = m.preferred.refresh_mhz();
+                        assert!(r > 23_000 && r <= u64::from(cap) * 1000, "{what}: {r}");
+                        for at in [54, 108] {
+                            if let Some(mhz) = dtd_mhz(&e[at..at + 18]) {
+                                assert!(
+                                    mhz <= u64::from(cap) * 1000,
+                                    "{what}: DTD at {at} {mhz} mHz"
+                                );
+                            }
                         }
-                    }
-                    if cap < 60 {
-                        assert_eq!(&e[35..38], &[0, 0, 0], "{what}");
+                        if cap < 60 {
+                            assert_eq!(&e[35..38], &[0, 0, 0], "{what}");
+                        }
                     }
                 }
             }
+        }
+    }
+
+    /// ★ 画面の大きさ（21・22 バイト目）は、cm に丸めてから 1..=255 に切る：横 965 画素以上でも
+    /// 25 cm に張り付かない。
+    #[test]
+    fn the_screen_size_bytes_are_whole_centimetres() {
+        for (w, h, cm) in [
+            (640, 480, (17, 13)),
+            (1920, 1080, (51, 29)),
+            (2560, 1440, (68, 38)),
+            (3840, 2160, (102, 57)),
+        ] {
+            let m = Monitor::for_window(w, h, 60_000, dual().max_pixel_khz, 0);
+            let e = m.edid().unwrap();
+            assert_eq!((e[21], e[22]), cm, "{w}x{h}");
         }
     }
 }

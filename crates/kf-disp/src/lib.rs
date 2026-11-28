@@ -31,6 +31,7 @@ pub mod capsderive;
 pub mod capsoverlay;
 pub mod class;
 pub mod color;
+pub mod connector;
 pub mod dispcaps;
 pub mod edid;
 pub mod engine;

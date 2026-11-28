@@ -1273,7 +1273,7 @@ fn display_mode_control_follows_the_core_channels_programmed_mode_end_to_end() {
     use crate::model::{DisplayModel, GET_DISPLAY_MODE, GET_DISPLAY_MODE_SIZE};
     let mut dm = DisplayModel::new(
         &kf_chip::display::AMPERE,
-        vec![crate::edid::Monitor::default_1080p()],
+        vec![crate::edid::default_monitor()],
         crate::layout::for_version("580.65.06").unwrap(),
     );
     let mut e = engine();

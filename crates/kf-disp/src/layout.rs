@@ -217,7 +217,7 @@ mod tests {
         let model = |layouts| {
             crate::model::DisplayModel::new(
                 &kf_chip::display::TURING,
-                vec![crate::edid::Monitor::default_1080p()],
+                vec![crate::edid::default_monitor()],
                 layouts,
             )
         };

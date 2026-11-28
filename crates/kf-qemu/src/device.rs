@@ -75,6 +75,13 @@ pub struct Config {
     /// emulated vblank tick, in whole Hz, 24..=75; 0 (unset) caps at 75 with today's EDID.
     /// Validated by [`Config::check`]; needs `display=on`.
     pub display_max_fps: u32,
+    /// ★ `xres`：仮想モニターの優先モードの幅（0 は未設定で 1920）。`yres` と組で与え、`display=on`
+    /// が要る。設定だけで決まる断りは [`Config::check`]（[`kf_disp::edid::MonitorConfig::check`]）、
+    /// 接続口の上限を超える大きさの断りは、realize がゲストのドライバーの版を決めた後
+    /// （[`kf_rm::display::monitors`]）。
+    pub xres: u32,
+    /// ★ `yres`：優先モードの高さ（0 は未設定で 1080）。
+    pub yres: u32,
     /// ★ 2026-10-11: `channel-budget=<N>` — channels PER RUNLIST: the count the guest is told
     /// (`GET_NUM_CHANNELS`) AND the enforced twin cap. 0 (unset) = derived from the host
     /// ([`kf_abi::chanbudget`]); refused at realize above what the host can give or below the minimum.
@@ -97,8 +104,7 @@ pub struct Config {
 impl Config {
     /// ★ The properties that refuse each other or a value, by name — before anything is opened,
     /// so a refusal costs nothing: `display-broker` and `x11-dispsw` need `display`, and
-    /// `display-max-fps` is
-    /// [`kf_disp::pace::check`]'s.
+    /// `display-max-fps`・`xres`・`yres` are [`kf_disp::edid::MonitorConfig::check`]'s.
     ///
     /// # Errors
     /// The refusal.
@@ -114,8 +120,21 @@ impl Config {
                  the 2026-10-03 x11-dispsw note)"
                 .into());
         }
+        if self.gop && !self.display {
+            return Err(crate::gop::NEEDS_DISPLAY.into());
+        }
         crate::gpuuid::check(self)?;
-        kf_disp::pace::check(self.display, self.display_max_fps)
+        self.monitor().check(self.display)
+    }
+
+    /// 仮想モニターのプロパティ（`display-max-fps`・`xres`・`yres`）。
+    #[must_use]
+    pub fn monitor(&self) -> kf_disp::edid::MonitorConfig {
+        kf_disp::edid::MonitorConfig {
+            max_fps: self.display_max_fps,
+            xres: self.xres,
+            yres: self.yres,
+        }
     }
 }
 
@@ -384,15 +403,6 @@ impl Device {
                 kf_rm::gssnative::BOOT_CAP
             );
         }
-        // ★ The boot display (`gop=on`, `crate::gop`): decided from the configuration and the virtual
-        // monitor alone, so a refusal costs nothing. `None` with `gop=off`: every step below that
-        // reads it is then skipped, and the device is today's. ★ The same monitor the display
-        // model serves (`display-max-fps` included): the firmware's mode is the guest's native one.
-        let monitor = kf_rm::display::monitors(cfg.display_max_fps)
-            .into_iter()
-            .next()
-            .ok_or("no virtual monitor behind the display")?;
-        let gop = crate::gop::BootPlan::for_config(cfg.gop, cfg.display, cfg.bar1_bytes, &monitor)?;
         let gop_signed = crate::gop::SignedGop::for_config(cfg.gop, cfg.gop_efi.as_deref())?;
         let dev = kf_linux_raw::DevDir::open(c"/dev").map_err(|e| format!("open /dev: {e:?}"))?;
         let rm: &'static kf_host::HostRm = Box::leak(Box::new(
@@ -403,6 +413,46 @@ impl Device {
             )
             .map_err(|e| e.to_string())?,
         ));
+        // ★ The GUEST driver axis (`docs/design/V3_DRIVER_MATRIX.md` §4): the version every guest-facing
+        // layout is selected for. DECLARED by `guest-driver=`; unset, it defaults to the host's own
+        // version (the thin guest's host mode boots the host's modules) — and either way the guest's
+        // own fn-1 string is checked against it (`kf_rm::guestsysinfo`), so a wrong declaration is a
+        // named refusal, never a guest answered with another release's layouts.
+        let (guest, source) = match &cfg.guest_driver {
+            Some(v) => (v.clone(), "guest-driver="),
+            None => (rm.driver_version().to_string(), "defaulted to the host's"),
+        };
+        let version = kf_abi::DriverVersion::parse(&guest).ok_or(format!(
+            "guest driver version {guest:?} does not parse (want major.minor[.patch])"
+        ))?;
+        let table = kf_abi::versions::table_for(version)
+            .map_err(|e| format!("guest driver {version}: {e}"))?;
+        let abi = kf_rm::abi::gsp_abi_for(version)
+            .map_err(|e| format!("GSP ABI for {version}: {e:?}"))?;
+        eprintln!(
+            "kf3: guest driver {version} ({source}); measured ABI: static-info {:?}, element {:?}, \
+             init-args {:?}, rm-control params@{}, vgx {:?}",
+            table.gsp_static_info_wire(),
+            table.gsp_element_wire(),
+            table.gsp_init_args_wire(),
+            table.rm_control_wire().params_off,
+            table.vgx_version().map(|v| (v.major, v.minor)),
+        );
+        // ★ boot display（`gop=on`、`crate::gop`）：設定、ゲストのドライバーの版、仮想モニターから、何かを
+        // 確保する前に決める。`gop=off` では `None` で、それを読む後の段は飛ばす。モニターは表示モデルが
+        // 答えるのと同じもの（`display-max-fps`・`xres`・`yres` と、版の表から決まる接続口の上限）で、
+        // ファームウェアのモードがゲストの本来のモードになる。`display=off` ではモニターを作らない
+        // （表示の表が無い版でも realize できる）。
+        let monitor = if cfg.display {
+            let m = kf_rm::display::monitors(&cfg.monitor(), table)?
+                .into_iter()
+                .next()
+                .ok_or("no virtual monitor behind the display")?;
+            Some(m)
+        } else {
+            None
+        };
+        let gop = crate::gop::BootPlan::for_config(cfg.gop, cfg.bar1_bytes, monitor.as_ref())?;
         let (architecture, implementation, revision) = rm.arch_info();
         let family = Family::from_arch(architecture, implementation)
             .map_err(|e| format!("family: {e:?}"))?;
@@ -622,32 +672,6 @@ impl Device {
         };
         let boot = boot_regs(family, &facts);
         let config_words = config_words(family, &facts);
-
-        // ★ The GUEST driver axis (`docs/design/V3_DRIVER_MATRIX.md` §4): the version every guest-facing
-        // layout is selected for. DECLARED by `guest-driver=`; unset, it defaults to the host's own
-        // version (the thin guest's host mode boots the host's modules) — and either way the guest's
-        // own fn-1 string is checked against it (`kf_rm::guestsysinfo`), so a wrong declaration is a
-        // named refusal, never a guest answered with another release's layouts.
-        let (guest, source) = match &cfg.guest_driver {
-            Some(v) => (v.clone(), "guest-driver="),
-            None => (rm.driver_version().to_string(), "defaulted to the host's"),
-        };
-        let version = kf_abi::DriverVersion::parse(&guest).ok_or(format!(
-            "guest driver version {guest:?} does not parse (want major.minor[.patch])"
-        ))?;
-        let table = kf_abi::versions::table_for(version)
-            .map_err(|e| format!("guest driver {version}: {e}"))?;
-        let abi = kf_rm::abi::gsp_abi_for(version)
-            .map_err(|e| format!("GSP ABI for {version}: {e:?}"))?;
-        eprintln!(
-            "kf3: guest driver {version} ({source}); measured ABI: static-info {:?}, element {:?}, \
-             init-args {:?}, rm-control params@{}, vgx {:?}",
-            table.gsp_static_info_wire(),
-            table.gsp_element_wire(),
-            table.gsp_init_args_wire(),
-            table.rm_control_wire().params_off,
-            table.vgx_version().map(|v| (v.major, v.minor)),
-        );
 
         let id = kf_chip::bar0::PciIdentity {
             vendor: pci.vendor,
@@ -943,7 +967,7 @@ impl Device {
                         fd,
                         fb_length,
                         broker,
-                        cfg.display_max_fps,
+                        cfg.monitor(),
                     )
                 })?
                 .with_boot(gop.as_ref().map(crate::display::BootScan::of).transpose()?);
@@ -4390,6 +4414,8 @@ mod config_tests {
             display_broker: false,
             display_broker_vram: Default::default(),
             display_max_fps: 0,
+            xres: 0,
+            yres: 0,
             channel_budget: 0,
             gop: false,
             gop_efi: None,

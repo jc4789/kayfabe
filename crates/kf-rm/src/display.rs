@@ -14,8 +14,8 @@
 //! ## ★ Step (1), 2026-09-27: the link delegates to [`kf_disp::model::DisplayModel`]
 //!
 //! (`V3_DISPLAY.md`, the stop note's next step (1).) The link holds a [`SharedDisplayModel`] built
-//! from the chip's row, one default 1080p DVI monitor ([`kf_disp::edid::Monitor::default_1080p`])
-//! and the control layouts DERIVED for the guest's driver version
+//! from the chip's row, one DVI monitor ([`monitors`]: 1920x1080 unless the `xres`/`yres` properties say
+//! otherwise) and the control layouts DERIVED for the guest's driver version
 //! ([`kf_disp::layout::for_version`], `tools/derive_display_layouts.sh`), and:
 //!
 //! - **answers every control the model claims** ([`DisplayModel::claims`]): the M0 set below, plus
@@ -116,29 +116,40 @@ pub const MAX_DISPLAY_OBJECTS: usize = 256;
 pub type SharedDisplayModel = Arc<Mutex<DisplayModel>>;
 
 /// The monitors behind the virtual connectors: one DVI-D monitor with an EDID we author
-/// (`V3_DISPLAY.md` §4.7) — 1920×1080@60 unless `display-max-fps` is set (`max_fps`, 0 unset: the
-/// EDID is then byte-identical to the one before the property, D5), when the preferred mode and
-/// the range limit follow the cap ([`kf_disp::edid::Monitor::configured`], §8.16).
+/// (`V3_DISPLAY.md` §4.7)。大きさは `xres`・`yres`（未設定なら 1920x1080）、rate と range limits の
+/// 上限は `display-max-fps` に従い、pixel clock の上限はゲストのドライバーの版の表から決まる接続口の
+/// 申告（[`kf_disp::connector::ConnectorCaps`]）。作り方は [`kf_disp::edid::Monitor::configured`]。
 ///
 /// ★ Public because the boot display reads the SAME first monitor (`V3_DISPLAY.md` §4.11): kf3's
 /// option ROM carries its preferred mode and EDID, so the firmware's mode is the native one and the
-/// two statements of "what the monitor is" cannot disagree — both callers pass the same property.
-#[must_use]
-pub fn monitors(max_fps: u32) -> Vec<kf_disp::edid::Monitor> {
-    vec![kf_disp::edid::Monitor::configured(max_fps)]
+/// two statements of "what the monitor is" cannot disagree — both callers pass the same properties
+/// and the same guest driver.
+///
+/// # Errors
+/// その版の表が無い時と、プロパティの値でモニターが作れない時。理由を付けて断る。
+pub fn monitors(
+    cfg: &kf_disp::edid::MonitorConfig,
+    driver: &kf_abi::versions::DriverAbiTable,
+) -> Result<Vec<kf_disp::edid::Monitor>, String> {
+    let version = driver.driver_version().to_string();
+    let caps = kf_disp::connector::ConnectorCaps::for_version(&version)?;
+    Ok(vec![kf_disp::edid::Monitor::configured(cfg, &caps)?])
 }
 
-/// ★ The model for a chip's display row and a guest driver, or `None` when this tree has not
-/// derived that driver's display layouts (never a guessed layout: `kf_disp::layout`). `max_fps` is
-/// the `display-max-fps` property ([`monitors`]).
-#[must_use]
+/// ★ The model for a chip's display row and a guest driver over the [`monitors`] of `cfg`.
+///
+/// # Errors
+/// When this tree has not derived that driver's display layouts (never a guessed layout:
+/// `kf_disp::layout`), and every refusal of [`monitors`].
 pub fn model_for(
     driver: &kf_abi::versions::DriverAbiTable,
     row: &kf_chip::display::DisplayRow,
-    max_fps: u32,
-) -> Option<DisplayModel> {
-    let layouts = kf_disp::layout::for_version(&driver.driver_version().to_string())?;
-    Some(DisplayModel::new(row, monitors(max_fps), layouts))
+    cfg: &kf_disp::edid::MonitorConfig,
+) -> Result<DisplayModel, String> {
+    let version = driver.driver_version().to_string();
+    let layouts = kf_disp::layout::for_version(&version)
+        .ok_or_else(|| format!("no derived display layouts for driver {version}"))?;
+    Ok(DisplayModel::new(row, monitors(cfg, driver)?, layouts))
 }
 
 fn lock(m: &SharedDisplayModel) -> MutexGuard<'_, DisplayModel> {
@@ -301,15 +312,18 @@ impl DisplayPolicy {
         driver: kf_abi::versions::DriverAbiTable,
         row: &'static kf_chip::display::DisplayRow,
     ) -> DisplayPolicy {
-        // no display plane here (the GPU-free configuration): the property needs one, so unset
-        let model = model_for(&driver, row, 0).map(|m| Arc::new(Mutex::new(m)));
-        if model.is_none() {
-            eprintln!(
-                "kf-rm: display: no derived display layouts for guest driver {} — answering the M0 set only \
-                 (tools/derive_display_layouts.sh derives them)",
-                driver.driver_version()
-            );
-        }
+        // no display plane here (the GPU-free configuration): the properties need one, so unset
+        let model = match model_for(&driver, row, &kf_disp::edid::MonitorConfig::default()) {
+            Ok(m) => Some(Arc::new(Mutex::new(m))),
+            Err(e) => {
+                eprintln!(
+                    "kf-rm: display: {e} (guest driver {}) — answering the M0 set only \
+                     (tools/derive_display_layouts.sh derives the layouts)",
+                    driver.driver_version()
+                );
+                None
+            }
+        };
         DisplayPolicy::with(driver, row, model)
     }
 
@@ -994,20 +1008,58 @@ mod tests {
         *kf_abi::versions::table_for(kf_abi::versions::BENCH_DRIVER).expect("bench")
     }
 
-    /// ★ `display-max-fps` (§8.16): the model the guest's controls are answered from carries the
-    /// CONFIGURED monitor — the same one `monitors` hands the boot display's option ROM — and unset
-    /// is exactly today's 1080p60 monitor. (Mutation: a `model_for` that ignores the property serves
-    /// the 75 Hz range to a guest capped at 30.)
+    /// ★ 表示モデルは、`monitors` が boot display の option ROM に渡すのと同じモニターを持つ：
+    /// プロパティ（`display-max-fps`・`xres`・`yres`）が二つの経路で同じモニターになる。未設定は
+    /// 1920x1080@60。(Mutation: a `model_for` that ignores a property serves another monitor than the
+    /// boot display's.)
     #[test]
     fn the_model_serves_the_configured_monitor() {
-        assert_eq!(monitors(0), vec![kf_disp::edid::Monitor::default_1080p()]);
-        for fps in [0, 30, 60] {
-            let m = model_for(&abi(), &kf_chip::display::AMPERE, fps).expect("derived");
+        use kf_disp::edid::MonitorConfig;
+        let none = MonitorConfig::default();
+        let def = &monitors(&none, &abi()).unwrap()[0];
+        assert_eq!(
+            (
+                def.preferred.h_active,
+                def.preferred.v_active,
+                def.preferred.refresh_mhz()
+            ),
+            (1920, 1080, 60_000)
+        );
+        for (max_fps, xres, yres) in [
+            (0, 0, 0),
+            (30, 0, 0),
+            (60, 0, 0),
+            (0, 2560, 1440),
+            (60, 2560, 1440),
+        ] {
+            let cfg = MonitorConfig {
+                max_fps,
+                xres,
+                yres,
+            };
+            let m = model_for(&abi(), &kf_chip::display::AMPERE, &cfg).expect("derived");
             let mon = &m.connectors.first().expect("a connector").monitor;
-            assert_eq!(mon, &monitors(fps)[0], "{fps}");
-            let want = if fps == 0 { 75 } else { fps };
-            assert_eq!(u32::from(mon.edid().unwrap()[78]), want, "{fps}");
+            assert_eq!(mon, &monitors(&cfg, &abi()).unwrap()[0], "{cfg:?}");
+            let want = if max_fps == 0 { 75 } else { max_fps };
+            assert_eq!(u32::from(mon.edid().unwrap()[78]), want, "{cfg:?}");
+            assert_eq!(
+                (mon.preferred.h_active, mon.preferred.v_active),
+                cfg.size(),
+                "{cfg:?}"
+            );
         }
+        // 受けられない値は二つの経路とも同じ理由で断る
+        let bad = MonitorConfig {
+            max_fps: 0,
+            xres: 2560,
+            yres: 0,
+        };
+        let e = monitors(&bad, &abi()).unwrap_err();
+        assert!(e.contains("xres=2560"), "{e}");
+        assert_eq!(
+            model_for(&abi(), &kf_chip::display::AMPERE, &bad).unwrap_err(),
+            e
+        );
     }
 
     fn policy() -> DisplayPolicy {
@@ -1384,7 +1436,7 @@ mod tests {
     #[test]
     fn display_allocs_are_tracked_and_frees_release_them() {
         let shared: SharedDisplayModel = Arc::new(Mutex::new(
-            model_for(&abi(), &kf_chip::display::AMPERE, 0).expect("derived"),
+            model_for(&abi(), &kf_chip::display::AMPERE, &Default::default()).expect("derived"),
         ));
         let mut p = DisplayPolicy::over(abi(), &kf_chip::display::AMPERE, shared.clone());
         let mut registry = p.registry().unwrap();
@@ -1477,7 +1529,7 @@ mod tests {
     #[test]
     fn the_hotplug_event_registers_and_retires() {
         let shared: SharedDisplayModel = Arc::new(Mutex::new(
-            model_for(&abi(), &kf_chip::display::AMPERE, 0).expect("derived"),
+            model_for(&abi(), &kf_chip::display::AMPERE, &Default::default()).expect("derived"),
         ));
         let mut p = DisplayPolicy::over_shared(abi(), &kf_chip::display::AMPERE, &shared);
         let mut registry = p.registry().unwrap();
@@ -1530,7 +1582,7 @@ mod tests {
     #[test]
     fn an_attached_plane_gets_the_statements_and_a_wake() {
         let shared: SharedDisplayModel = Arc::new(Mutex::new(
-            model_for(&abi(), &kf_chip::display::AMPERE, 0).expect("derived"),
+            model_for(&abi(), &kf_chip::display::AMPERE, &Default::default()).expect("derived"),
         ));
         let woke = Arc::new(std::sync::atomic::AtomicU32::new(0));
         {
@@ -1577,7 +1629,7 @@ mod tests {
     #[test]
     fn rmfree_flags_mark_the_display_object_the_control_names() {
         let shared: SharedDisplayModel = Arc::new(Mutex::new(
-            model_for(&abi(), &kf_chip::display::AMPERE, 0).expect("derived"),
+            model_for(&abi(), &kf_chip::display::AMPERE, &Default::default()).expect("derived"),
         ));
         shared
             .lock()

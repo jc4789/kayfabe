@@ -12,13 +12,16 @@
 //! ## The topology we present
 //! - `heads` / `windows` from the chip's row (4 / 8 on every family we serve: two windows per head,
 //!   windows `2h` and `2h+1` owned by head `h`, the layout NVKMS itself defaults to).
-//! - one connector per configured monitor: a DVI-D connector on SOR `i`, protocol
-//!   `SINGLE_TMDS_A`, display id `0x100 << i` — no DPCD, no link training, EDID over
-//!   `SPECIFIC_GET_EDID_V2` (the simplest connector NVKMS accepts, §4.7).
+//! - one connector per configured monitor: a DVI-D connector on SOR `i`, display id `0x100 << i`
+//!   — no DPCD, no link training, EDID over `SPECIFIC_GET_EDID_V2` (§4.7). TMDS の link は版の表で
+//!   決まり（[`TmdsLink::of`]）、表のある版では dual link：protocol は `SOR_DUAL_TMDS`、`DFP_GET_INFO`
+//!   の LINK は `DUAL`、`GET_PCLK_LIMIT` はモニターの `max_pixel_khz`
+//!   （[`crate::connector::ConnectorCaps`]）。
 //! - a FIXED crossbar (`SYSTEM_GET_CAPS_V2` derives `CROSS_BAR_SUPPORTED` from this model answering
 //!   `DFP_ASSIGN_SOR`, [`crate::dispcaps`]): `DFP_ASSIGN_SOR` reports connector `i` on SOR `i` and
 //!   never moves it, the routing the real GPU reported for its one connected display.
 
+use crate::connector::TmdsLink;
 use crate::edid::Monitor;
 use crate::layout::{Layouts, Params};
 use crate::ports::Ports;
@@ -492,6 +495,9 @@ pub enum Statement {
 #[derive(Debug)]
 pub struct DisplayModel {
     l: &'static Layouts,
+    /// 接続口の TMDS の link の種類（[`TmdsLink::of`]、版の表で決まる）。`OR_GET_INFO` と
+    /// `DFP_GET_INFO` はこれを答える。
+    pub link: TmdsLink,
     /// The chip's IP version.
     pub ip_version: u32,
     /// Heads presented.
@@ -627,6 +633,7 @@ impl DisplayModel {
             .collect();
         DisplayModel {
             l: layouts,
+            link: TmdsLink::of(layouts),
             ip_version: row.ip_version,
             heads: row.heads.min(8),
             windows: row.windows.min(32),
@@ -856,6 +863,7 @@ impl DisplayModel {
     pub fn reset_life(&mut self) -> usize {
         let DisplayModel {
             l: _,
+            link: _,
             ip_version: _,
             heads: _,
             windows: _,
@@ -905,8 +913,10 @@ impl DisplayModel {
 
     /// ★ Answer with another driver version's `layouts` (a `ReselectAtFn1` rebuild for the guest's
     /// own version). Everything stated so far is kept; the ports and the plane stay attached.
+    /// link の種類は新しい表から決め直す（モニターの `max_pixel_khz` は realize の時の版の値のまま）。
     pub fn retarget(&mut self, layouts: &'static Layouts) {
         self.l = layouts;
+        self.link = TmdsLink::of(layouts);
     }
 
     /// ★ Hostile guest: how many instances of `kind` this display has — the bound every
@@ -1472,10 +1482,13 @@ impl DisplayModel {
                 let c = self.connector(id).ok_or(NV_ERR_INVALID_ARGUMENT)?.clone();
                 p.set("index", u64::from(c.or_index));
                 p.set("type", k("NV0073_CTRL_SPECIFIC_OR_TYPE_SOR")?);
-                p.set(
-                    "protocol",
-                    k("NV0073_CTRL_SPECIFIC_OR_PROTOCOL_SOR_SINGLE_TMDS_A")?,
-                );
+                // dual link なら SOR_DUAL_TMDS：NVKMS は 165 MHz を超えるモードで protocol を
+                // SOR_DUAL_TMDS に替えて通す（`nvkms-evo.c:6765-6779`）
+                let protocol = match self.link {
+                    TmdsLink::Dual => "NV0073_CTRL_SPECIFIC_OR_PROTOCOL_SOR_DUAL_TMDS",
+                    TmdsLink::Single => "NV0073_CTRL_SPECIFIC_OR_PROTOCOL_SOR_SINGLE_TMDS_A",
+                };
+                p.set("protocol", k(protocol)?);
                 p.set("location", k("NV0073_CTRL_SPECIFIC_OR_LOCATION_CHIP")?);
                 p.set("bIsLitByVbios", 0);
                 p.set("bIsDispDynamic", 0);
@@ -1572,9 +1585,14 @@ impl DisplayModel {
                 let mut p = self.view("NV0073_CTRL_DFP_GET_INFO_PARAMS", params)?;
                 let id = p.get("displayId").unwrap_or(0) as u32;
                 self.connector(id).ok_or(NV_ERR_INVALID_ARGUMENT)?;
-                // SIGNAL (2:0) = TMDS, LINK (21:20) = SINGLE; not HDMI-capable (a DVI monitor)
-                let flags = k("NV0073_CTRL_DFP_FLAGS_SIGNAL_TMDS")?
-                    | (k("NV0073_CTRL_DFP_FLAGS_LINK_SINGLE")? << 20);
+                // SIGNAL (2:0) = TMDS、LINK (21:20) = 接続口の link の種類；HDMI ではない（DVI の
+                // モニター）。NVKMS の maxPixelClockKHz は、SOR の dualTMDS と LINK_DUAL が両方立つと
+                // dual link の値になる（`nvkms-dpy.c:1022-1036`）
+                let link = match self.link {
+                    TmdsLink::Dual => "NV0073_CTRL_DFP_FLAGS_LINK_DUAL",
+                    TmdsLink::Single => "NV0073_CTRL_DFP_FLAGS_LINK_SINGLE",
+                };
+                let flags = k("NV0073_CTRL_DFP_FLAGS_SIGNAL_TMDS")? | (k(link)? << 20);
                 p.set("flags", flags);
                 p.set("UHBRSupportedByDfp", 0);
                 Ok(p.buf)
@@ -1970,7 +1988,7 @@ mod tests {
     fn blackwell_imp_returns_one_required_tile_for_each_active_head() {
         let mut m = DisplayModel::new(
             &kf_chip::display::BLACKWELL_GB20X,
-            vec![Monitor::default_1080p()],
+            vec![crate::edid::default_monitor()],
             crate::layout::for_version("580.159.04").unwrap(),
         );
         let s = "NVC372_CTRL_IS_MODE_POSSIBLE_PARAMS";
@@ -1997,7 +2015,7 @@ mod tests {
         for version in ["580.65.06", "580.159.04", "590.48.01", "595.91.07", "615.78.08"] {
             let mut m = DisplayModel::new(
                 &kf_chip::display::BLACKWELL_GB20X,
-                vec![Monitor::default_1080p()],
+                vec![crate::edid::default_monitor()],
                 crate::layout::for_version(version).unwrap(),
             );
             for (indices, dsc, expected) in [
@@ -2036,7 +2054,7 @@ mod tests {
     fn model() -> DisplayModel {
         DisplayModel::new(
             &kf_chip::display::AMPERE,
-            vec![Monitor::default_1080p()],
+            vec![crate::edid::default_monitor()],
             crate::layout::for_version("580.159.04").expect("layouts"),
         )
     }
@@ -2120,7 +2138,7 @@ mod tests {
         m.answer_hotplug_edid_seen(true);
         assert_eq!(m.control(hp, &[0; 12]), Some(Ok(words(&[0, 0, 0]))));
         // … listed again after a hotplug (a new monitor), until it is read again
-        let mut other = Monitor::default_1080p();
+        let mut other = crate::edid::default_monitor();
         other.max_pixel_khz += 1;
         assert_eq!(m.set_monitor(0, other), Some(id));
         assert_eq!(m.control(hp, &[0; 12]), Some(Ok(words(&[0, 0, id]))));
@@ -2193,7 +2211,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(get(&m, s, &r, "type"), 2, "SOR");
-        assert_eq!(get(&m, s, &r, "protocol"), 1, "SINGLE_TMDS_A");
+        assert_eq!(get(&m, s, &r, "protocol"), 5, "SOR_DUAL_TMDS");
         let s = "NV0073_CTRL_SPECIFIC_GET_EDID_V2_PARAMS";
         let mut q = Params::new(m.layouts(), s, &vec![0; size(&m, s)]).unwrap();
         q.set("displayId", u64::from(id));
@@ -2214,6 +2232,72 @@ mod tests {
             m.control(cmd(&m, "NV0073_CTRL_CMD_SPECIFIC_GET_EDID_V2"), &q.buf),
             Some(Err(NV_ERR_INVALID_ARGUMENT))
         );
+    }
+
+    /// 接続口の答え（`OR_GET_INFO` の protocol、`DFP_GET_INFO` の LINK、`GET_PCLK_LIMIT`）を一つの
+    /// display について読む。
+    fn connector_answers(m: &mut DisplayModel) -> (u64, u64, u64) {
+        let id = u64::from(m.connectors[0].display_id);
+        let ask = |m: &mut DisplayModel, c: &str, s: &'static str| {
+            let mut q = Params::new(m.layouts(), s, &vec![0; size(m, s)]).unwrap();
+            q.set("displayId", id);
+            m.control(cmd(m, c), &q.buf).unwrap().unwrap()
+        };
+        let s = "NV0073_CTRL_SPECIFIC_OR_GET_INFO_PARAMS";
+        let r = ask(m, "NV0073_CTRL_CMD_SPECIFIC_OR_GET_INFO", s);
+        let protocol = get(m, s, &r, "protocol");
+        let s = "NV0073_CTRL_DFP_GET_INFO_PARAMS";
+        let r = ask(m, "NV0073_CTRL_CMD_DFP_GET_INFO", s);
+        let flags = get(m, s, &r, "flags");
+        let s = "NV0073_CTRL_SPECIFIC_GET_PCLK_LIMIT_PARAMS";
+        let r = ask(m, "NV0073_CTRL_CMD_SPECIFIC_GET_PCLK_LIMIT", s);
+        let pclk = get(m, s, &r, "orPclkLimit");
+        assert_eq!(get(m, s, &r, "pclkLimit"), pclk);
+        (protocol, flags, pclk)
+    }
+
+    /// ★ 表のある全部の版で、接続口は dual link と答える：protocol は `SOR_DUAL_TMDS`（5）、
+    /// `DFP_GET_INFO` は SIGNAL が TMDS（0）で LINK（21:20）が `DUAL`（2）、`GET_PCLK_LIMIT` は
+    /// [`crate::connector::ConnectorCaps`] の上限（DTD の上限の 655 350 kHz）。
+    #[test]
+    fn every_derived_version_answers_a_dual_link_connector() {
+        for v in [
+            "580.65.06",
+            "580.94.02",
+            "580.159.04",
+            "590.48.01",
+            "595.91.07",
+            "615.78.08",
+        ] {
+            let caps = crate::connector::ConnectorCaps::for_version(v).unwrap();
+            let mon = Monitor::configured(&crate::edid::MonitorConfig::default(), &caps).unwrap();
+            let mut m = DisplayModel::new(
+                &kf_chip::display::AMPERE,
+                vec![mon],
+                crate::layout::for_version(v).unwrap(),
+            );
+            assert_eq!(m.link, TmdsLink::Dual, "{v}");
+            assert_eq!(connector_answers(&mut m), (5, 2 << 20, 655_350), "{v}");
+        }
+    }
+
+    /// 版の表に dual link の定数が無ければ、今までの single link の答え：protocol は
+    /// `SOR_SINGLE_TMDS_A`（1）、LINK は `SINGLE`（1）、上限は 165 000 kHz。
+    #[test]
+    fn a_table_without_the_dual_constants_answers_a_single_link_connector() {
+        let tsv = include_str!("../data/layouts-615.78.08.tsv");
+        let cut: String = tsv
+            .lines()
+            .filter(|l| !l.contains("\tNV0073_CTRL_DFP_FLAGS_LINK_DUAL\t"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let l: &'static Layouts = Box::leak(Box::new(Layouts::parse(&cut)));
+        let link = TmdsLink::of(l);
+        assert_eq!(link, TmdsLink::Single);
+        let caps = crate::connector::ConnectorCaps::from_facts(link, 1_190_000, 600_000);
+        let mon = Monitor::configured(&crate::edid::MonitorConfig::default(), &caps).unwrap();
+        let mut m = DisplayModel::new(&kf_chip::display::AMPERE, vec![mon], l);
+        assert_eq!(connector_answers(&mut m), (1, 1 << 20, 165_000));
     }
 
     /// ★ 2026-10-14: `MAP_SHARED_DATA` states the display shared-data page to the worker (which
@@ -2295,7 +2379,7 @@ mod tests {
         use crate::ports::HeadTiming;
         let mut m = DisplayModel::new(
             &kf_chip::display::AMPERE,
-            vec![Monitor::default_1080p()],
+            vec![crate::edid::default_monitor()],
             crate::layout::for_version("580.65.06").expect("layouts"),
         );
         let words = |r: &[u8]| -> Vec<u32> {
@@ -2868,11 +2952,12 @@ mod tests {
         let ask = |m: &mut DisplayModel| m.control(id, &vec![0; size(m, s)]).unwrap().unwrap();
         let r = ask(&mut m);
         assert_eq!(get(&m, s, &r, "hotPlugMask"), 0, "nothing pending at boot");
-        let mon = Monitor::for_window(1600, 900, 60_000, 165_000, 0);
+        let max = m.connectors[0].monitor.max_pixel_khz;
+        let mon = Monitor::for_window(1600, 900, 60_000, max, 0);
         assert_eq!(m.set_monitor(0, mon.clone()), Some(0x100));
         assert_eq!(m.set_monitor(0, mon), None, "the same monitor is no change");
         assert_eq!(
-            m.set_monitor(5, Monitor::default_1080p()),
+            m.set_monitor(5, crate::edid::default_monitor()),
             None,
             "no such connector"
         );
@@ -2934,7 +3019,7 @@ mod tests {
         for v in ["580.65.06", "580.159.04"] {
             let mut m = DisplayModel::new(
                 &kf_chip::display::AMPERE,
-                vec![Monitor::default_1080p()],
+                vec![crate::edid::default_monitor()],
                 crate::layout::for_version(v).expect("layouts"),
             );
             let words = |w: &[u32]| -> Vec<u8> { w.iter().flat_map(|x| x.to_le_bytes()).collect() };
@@ -2998,7 +3083,7 @@ mod tests {
         for v in ["580.65.06", "580.159.04"] {
             let mut m = DisplayModel::new(
                 &kf_chip::display::AMPERE,
-                vec![Monitor::default_1080p()],
+                vec![crate::edid::default_monitor()],
                 crate::layout::for_version(v).expect("layouts"),
             );
             let words = |w: &[u32]| -> Vec<u8> { w.iter().flat_map(|x| x.to_le_bytes()).collect() };
@@ -3088,7 +3173,7 @@ mod tests {
         for v in ["580.65.06", "580.159.04"] {
             let mut m = DisplayModel::new(
                 &kf_chip::display::ADA,
-                vec![Monitor::default_1080p()],
+                vec![crate::edid::default_monitor()],
                 crate::layout::for_version(v).expect("layouts"),
             );
             let at = (0xc1d0_0002, 0xff0a_0000);
@@ -3197,7 +3282,7 @@ mod tests {
     fn ada(version: &str) -> DisplayModel {
         DisplayModel::new(
             &kf_chip::display::ADA,
-            vec![Monitor::default_1080p()],
+            vec![crate::edid::default_monitor()],
             crate::layout::for_version(version).expect("layouts"),
         )
     }
@@ -3219,7 +3304,7 @@ mod tests {
             for version in ["580.65.06", "580.159.04", "590.48.01", "595.91.07", "615.78.08"] {
                 let mut m = DisplayModel::new(
                     row,
-                    vec![Monitor::default_1080p()],
+                    vec![crate::edid::default_monitor()],
                     crate::layout::for_version(version).unwrap(),
                 );
                 let caps = caps_of(&mut m);
@@ -3336,7 +3421,7 @@ mod tests {
         assert_eq!(caps_of(&mut amp), [0x00, 0x0c]);
         let mut tu = DisplayModel::new(
             &kf_chip::display::TURING,
-            vec![Monitor::default_1080p()],
+            vec![crate::edid::default_monitor()],
             crate::layout::for_version("580.159.04").expect("layouts"),
         );
         assert_eq!(caps_of(&mut tu), [0x00, 0x0c]);
@@ -3475,7 +3560,10 @@ mod tests {
         // two monitors: display 0x200 is on SOR 1, and the table lists both
         let mut two = DisplayModel::new(
             &kf_chip::display::ADA,
-            vec![Monitor::default_1080p(), Monitor::default_1080p()],
+            vec![
+                crate::edid::default_monitor(),
+                crate::edid::default_monitor(),
+            ],
             crate::layout::for_version("580.65.06").expect("layouts"),
         );
         let r2 = assign_sor(&mut two, |p| {
@@ -3573,7 +3661,11 @@ mod tests {
         let tsv = include_str!("../data/layouts-580.65.06.tsv")
             .replace("VERSION\t580.65.06", "VERSION\t9.9.9");
         let l: &'static Layouts = Box::leak(Box::new(Layouts::parse(&tsv)));
-        let mut m = DisplayModel::new(&kf_chip::display::ADA, vec![Monitor::default_1080p()], l);
+        let mut m = DisplayModel::new(
+            &kf_chip::display::ADA,
+            vec![crate::edid::default_monitor()],
+            l,
+        );
         assert_eq!(caps_of(&mut m), [0, 0]);
         assert_eq!(caps_of(&mut m), [0, 0]);
         assert_eq!(m.caps_unverified, 2);

@@ -40,6 +40,11 @@ pub const FB_BAR: u8 = 1;
 /// where FB physical 0 — store offset 0 — sits before BAR1 goes virtual.
 pub const FB_OFFSET: u64 = 0;
 
+/// `gop=on` を `display=on` なしで与えた時の断り。`Config::check`（`/dev` を開く前）と
+/// [`BootPlan::for_config`] が同じ文で断る。
+pub const NEEDS_DISPLAY: &str = "gop=on needs display=on: the boot display is the virtual NVDisplay's \
+     first picture (docs/design/V3_DISPLAY.md §4.11)";
+
 /// ★ What `gop=on` decided at realize: the framebuffer and the monitor's EDID.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BootPlan {
@@ -51,7 +56,8 @@ pub struct BootPlan {
 
 impl BootPlan {
     /// ★ The plan for a device's configuration: `None` with `gop=off` (today's device, unchanged),
-    /// or the boot framebuffer for `monitor`'s preferred mode.
+    /// or the boot framebuffer for `monitor`'s preferred mode. `monitor` は `display=on` の時の仮想
+    /// モニターで、`display=off` なら `None`。
     ///
     /// # Errors
     /// By name, before anything is reserved: `gop=on` without `display=on` (the boot display is the
@@ -59,20 +65,15 @@ impl BootPlan {
     /// mode the ROM cannot describe; a framebuffer larger than the guest's BAR1.
     pub fn for_config(
         gop: bool,
-        display: bool,
         bar1_bytes: u64,
-        monitor: &kf_disp::edid::Monitor,
+        monitor: Option<&kf_disp::edid::Monitor>,
     ) -> Result<Option<BootPlan>, String> {
         if !gop {
             return Ok(None);
         }
-        if !display {
-            return Err(
-                "gop=on needs display=on: the boot display is the virtual NVDisplay's first picture \
-                 (docs/design/V3_DISPLAY.md §4.11)"
-                    .into(),
-            );
-        }
+        let Some(monitor) = monitor else {
+            return Err(NEEDS_DISPLAY.into());
+        };
         let (w, h) = (monitor.preferred.h_active, monitor.preferred.v_active);
         let geometry = Geometry::for_mode(w, h)
             .map_err(|e| format!("gop=on: the monitor's {w}x{h} mode: {e}"))?;
@@ -271,7 +272,10 @@ mod tests {
     use kf_oprom::Descriptor;
 
     fn monitor() -> kf_disp::edid::Monitor {
-        kf_rm::display::monitors(0).remove(0)
+        let table = kf_abi::versions::table_for(kf_abi::versions::BENCH_DRIVER).expect("bench");
+        kf_rm::display::monitors(&Default::default(), table)
+            .expect("monitor")
+            .remove(0)
     }
 
     /// ⊘ The default: no plan, whatever else is configured — every `gop` path is skipped.
@@ -279,7 +283,7 @@ mod tests {
     fn gop_off_plans_nothing() {
         for display in [false, true] {
             assert_eq!(
-                BootPlan::for_config(false, display, 256 << 20, &monitor()),
+                BootPlan::for_config(false, 256 << 20, display.then(monitor).as_ref()),
                 Ok(None)
             );
         }
@@ -287,13 +291,37 @@ mod tests {
 
     #[test]
     fn gop_on_without_display_is_refused_by_name() {
-        let e = BootPlan::for_config(true, false, 256 << 20, &monitor()).unwrap_err();
+        let e = BootPlan::for_config(true, 256 << 20, None).unwrap_err();
         assert!(e.contains("display=on"), "{e}");
+    }
+
+    /// `xres=2560,yres=1440` のモニター：boot framebuffer は 2560x1440（pitch 10240）で BAR1 に収まり、
+    /// option ROM の EDID は表示モデルが答えるのと同じバイト列。
+    #[test]
+    fn a_2560x1440_monitor_plans_its_boot_framebuffer() {
+        let table = kf_abi::versions::table_for(kf_abi::versions::BENCH_DRIVER).expect("bench");
+        let cfg = kf_disp::edid::MonitorConfig {
+            max_fps: 0,
+            xres: 2560,
+            yres: 1440,
+        };
+        let m = kf_rm::display::monitors(&cfg, table)
+            .expect("monitor")
+            .remove(0);
+        let p = BootPlan::for_config(true, 256 << 20, Some(&m))
+            .unwrap()
+            .unwrap();
+        let g = p.fb.geometry;
+        assert_eq!((g.width, g.height, g.pitch), (2560, 1440, 10240));
+        assert!(p.bytes() >= 10240 * 1440);
+        assert_eq!(p.edid, m.edid().unwrap().to_vec());
+        let l = kf_disp::scanout::boot_layer(&p.surface()).expect("the boot layer plans");
+        assert!(l.extent <= p.bytes());
     }
 
     #[test]
     fn the_1080p_monitor_gives_bar1_offset_0_and_g_0x7f0000() {
-        let p = BootPlan::for_config(true, true, 256 << 20, &monitor())
+        let p = BootPlan::for_config(true, 256 << 20, Some(&monitor()))
             .unwrap()
             .unwrap();
         assert_eq!((p.fb.bar, p.fb.offset), (1, 0));
@@ -313,16 +341,16 @@ mod tests {
 
     #[test]
     fn a_framebuffer_larger_than_bar1_is_refused_by_name() {
-        let e = BootPlan::for_config(true, true, 0x40_0000, &monitor()).unwrap_err();
+        let e = BootPlan::for_config(true, 0x40_0000, Some(&monitor())).unwrap_err();
         assert!(e.contains("bar1-size") && e.contains("0x7f0000"), "{e}");
-        assert!(BootPlan::for_config(true, true, 0x7F_0000, &monitor()).is_ok());
+        assert!(BootPlan::for_config(true, 0x7F_0000, Some(&monitor())).is_ok());
     }
 
     /// The ROM carries the identity kf3 presents and the plan's descriptor, around the embedded
     /// driver byte for byte.
     #[test]
     fn the_rom_carries_the_presented_identity_and_the_plan() {
-        let p = BootPlan::for_config(true, true, 256 << 20, &monitor())
+        let p = BootPlan::for_config(true, 256 << 20, Some(&monitor()))
             .unwrap()
             .unwrap();
         let rom = p.rom(0x10de, 0x2504, 0x03_00_00, None).unwrap();
@@ -364,7 +392,7 @@ mod tests {
 
         let signed = kf_oprom::pe::synthetic_signed(kf_gop_image::KF_GOP_EFI, 1500);
         let s = SignedGop::from_bytes("mem", signed.clone()).unwrap();
-        let p = BootPlan::for_config(true, true, 256 << 20, &monitor())
+        let p = BootPlan::for_config(true, 256 << 20, Some(&monitor()))
             .unwrap()
             .unwrap();
         let rom = p.rom(0x10de, 0x2504, 0x03_00_00, Some(&s)).unwrap();
@@ -412,7 +440,7 @@ mod tests {
     /// every chain build gets that same cell, and the seat carries G and the guest's BAR1.
     #[test]
     fn gop_on_wires_one_cell_into_both_halves() {
-        let plan = BootPlan::for_config(true, true, 256 << 20, &monitor())
+        let plan = BootPlan::for_config(true, 256 << 20, Some(&monitor()))
             .unwrap()
             .unwrap();
         let w = ConsoleWiring::for_plan(Some(&plan), 256 << 20);
