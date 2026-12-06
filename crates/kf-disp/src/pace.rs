@@ -13,7 +13,8 @@
 //! frame is copied at most once per tick. Who ticks is [`crate::tick::TickSource`]'s question.
 //!
 //! Pure and GPU-free, so every rule is tested on the host:
-//! - [`check`] — the property's validation, by name (D3: above 75 Hz is refused);
+//! - [`check`] — the property's validation, by name（上限は接続口の申告から決まり、
+//!   [`crate::edid::Monitor::configured`] が断る）;
 //! - [`cap_hz`], [`preferred_hz`] — the two numbers: a constant cap (75 when unset, D5) and the
 //!   EDID's preferred refresh, which may follow the host's monitor;
 //! - [`paced_period_ns`] and [`Pacer`] — the clamped tick, per head (its source: [`crate::tick`]);
@@ -30,11 +31,9 @@ use crate::engine::HeadMode;
 use crate::ports::MAX_HEADS;
 use crate::tick::{Handoff, Source, TickSource};
 
-/// The lowest configurable bound: the floor of [`crate::edid::Timing::cvt_rb`] — no authored
+/// The lowest configurable bound: the floor of [`crate::edid::Timing::cvt_rb2`] — no authored
 /// mode refreshes slower.
 pub const MIN_HZ: u32 = 24;
-/// The highest: kayfabe's authoring ceiling, the EDID range limit's maximum (D3).
-pub const MAX_HZ: u32 = 75;
 /// ★ D5: unset, the cap is the most any EDID kayfabe authors advertises — so it never contradicts
 /// a mode the monitor offers, and the default EDID stays byte-identical.
 pub const UNSET_CAP_HZ: u32 = 75;
@@ -47,7 +46,8 @@ pub const WINDOW_NS: u64 = 1_000_000_000;
 pub const OVER_SLACK: u64 = 2;
 
 /// ★ The `display-max-fps` property, validated by name: 0 (unset) always; otherwise only with the
-/// display on and inside `[MIN_HZ, MAX_HZ]`.
+/// display on and at least [`MIN_HZ`]. 上限は定数でなく、その大きさのモードの pixel clock が接続口の
+/// 上限に収まるかで決まる（[`crate::edid::Monitor::configured`]）。
 ///
 /// # Errors
 /// The refusal, naming the property, the value and the bound it broke.
@@ -66,12 +66,6 @@ pub fn check(display: bool, hz: u32) -> Result<(), String> {
              carries (CVT reduced blanking)"
         ));
     }
-    if hz > MAX_HZ {
-        return Err(format!(
-            "display-max-fps={hz} is above {MAX_HZ} Hz: refused (OWNER_RULINGS §M D3) — the \
-             virtual monitor's EDID range ends at {MAX_HZ} Hz"
-        ));
-    }
     Ok(())
 }
 
@@ -82,7 +76,7 @@ pub fn cap_hz(cfg_hz: u32) -> u32 {
     if cfg_hz == 0 {
         UNSET_CAP_HZ
     } else {
-        cfg_hz.clamp(MIN_HZ, MAX_HZ)
+        cfg_hz.max(MIN_HZ)
     }
 }
 
@@ -104,22 +98,23 @@ pub fn paced_period_ns(raster_ns: u64, cap_hz: u32) -> u64 {
 }
 
 /// ★ The EDID's preferred refresh in Hz: `cfg_hz` is the property (0 unset), `host_mhz` the host
-/// window's refresh in millihertz (0 unknown), rounded to Hz and clamped to the EDID's range.
+/// window's refresh in millihertz (0 unknown), rounded to Hz, at least [`MIN_HZ`] and never above
+/// the cap ([`cap_hz`]).
 ///
 /// | cfg | host | preferred |
 /// |---|---|---|
 /// | 0 | 0 | 60 |
-/// | 0 | S | S |
+/// | 0 | S | min(75, S) |
 /// | B | 0 | B |
 /// | B | S | min(B, S) |
 ///
 /// The size fit (`Monitor::for_window`) may lower a rate above 60 further.
 #[must_use]
 pub fn preferred_hz(cfg_hz: u32, host_mhz: u32) -> u32 {
-    let host = (host_mhz != 0).then(|| (host_mhz.saturating_add(500) / 1000).clamp(MIN_HZ, MAX_HZ));
+    let host = (host_mhz != 0).then(|| (host_mhz.saturating_add(500) / 1000).max(MIN_HZ));
     match (cfg_hz, host) {
         (0, None) => DEFAULT_PREFERRED_HZ,
-        (0, Some(s)) => s,
+        (0, Some(s)) => cap_hz(0).min(s),
         (b, None) => cap_hz(b),
         (b, Some(s)) => cap_hz(b).min(s),
     }
@@ -951,20 +946,16 @@ mod tests {
         }
     }
 
-    /// ★ The property is refused by name outside its range or without the display; 0 is "unset".
-    /// (Mutations: a `>=` for `>` at 75 refuses 75; a missing display check accepts it headless.)
+    /// ★ The property is refused by name below its floor or without the display; 0 is "unset".
+    /// 上の端は定数で断らない（接続口の上限は `edid::Monitor::configured` の試験が受け持つ）。
+    /// (Mutations: a `>` for `>=` at 24 refuses 24; a missing display check accepts it headless.)
     #[test]
     fn config_check_refuses_by_name() {
-        for ok in [0, 24, 30, 60, 75] {
+        for ok in [0, 24, 30, 60, 75, 76, 165, 240, 600] {
             assert_eq!(check(true, ok), Ok(()), "{ok}");
         }
         assert_eq!(check(false, 0), Ok(()), "unset needs no display");
-        for (hz, word) in [
-            (23, "below 24"),
-            (76, "above 75"),
-            (1000, "above 75"),
-            (1, "below"),
-        ] {
+        for (hz, word) in [(23, "below 24"), (1, "below")] {
             let e = check(true, hz).unwrap_err();
             assert!(
                 e.contains("display-max-fps") && e.contains(word),
@@ -1017,16 +1008,20 @@ mod tests {
         assert_eq!(preferred_hz(75, 60_000), 60);
         assert_eq!(preferred_hz(0, 59_940), 60, "59.94 rounds to 60");
         assert_eq!(preferred_hz(0, 50_000), 50, "unset follows the host");
-        assert_eq!(preferred_hz(0, 23_000), 24, "clamped to the EDID range");
+        assert_eq!(preferred_hz(0, 23_000), 24, "raised to the floor");
         assert_eq!(
             preferred_hz(0, 144_000),
             75,
-            "clamped to 75 (the size fit may lower it)"
+            "unset: never above the unset cap (the size fit may lower it)"
         );
         assert_eq!(preferred_hz(50, 0), 50);
         assert_eq!(preferred_hz(50, 144_000), 50);
+        assert_eq!(preferred_hz(240, 0), 240, "60 Hz を超える指定はそのまま");
+        assert_eq!(preferred_hz(240, 165_000), 165, "ホストの窓の拍の下");
+        assert_eq!(preferred_hz(165, 240_000), 165);
         assert_eq!(cap_hz(0), 75, "unset: 75 whatever the host does");
         assert_eq!(cap_hz(30), 30);
+        assert_eq!(cap_hz(240), 240);
     }
 
     /// ★ The pacer keeps a head in phase when its CLAMPED period did not change (a second Heads

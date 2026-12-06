@@ -5,15 +5,29 @@
 //! whose first detailed timing is the preferred mode (the size the operator or the QEMU window
 //! asked for) and whose range-limits descriptor bounds what NVKMS may validate against it.
 //!
-//! Layout references: VESA E-EDID Release A, Revision 2 (the 1.4 base block); VESA CVT 1.2 for the
-//! reduced-blanking timings a non-CEA size gets. Nothing here is NVIDIA-specific.
+//! 優先モードの pixel clock か porch が detailed timing descriptor に収まらない時（高い拍）は、
+//! DisplayID 2.x の拡張ブロック（タグ 70h）を一つ足し、優先モードをその Type VII の timing で申告する。
+//! その時、基本ブロックの 1 番目の DTD は、同じ大きさで DTD に収まる最も高い拍のモードになる。
+//!
+//! Layout references: VESA E-EDID Release A, Revision 2 (the 1.4 base block); VESA DisplayID v2.1a
+//! §2.1（EDID の拡張ブロックとしての DisplayID）、表 3-1（必須のデータブロック）、§4.2（Display
+//! Parameters）、§4.3.1（Type VII）; VESA CVT v2.1 §2.3・§4.2（RB Timing v2）for the timings a size
+//! that is not a CEA mode gets. Nothing here is NVIDIA-specific.
 
-/// Bytes in the EDID base block.
+/// Bytes in the EDID base block (and in each extension block).
 pub const EDID_BLOCK: usize = 128;
 
 /// detailed timing descriptor が表せる pixel clock の上限（kHz）。E-EDID A.2 §3.10.2 の表 3.21：
 /// 2 バイトに 10 kHz 単位で書き、範囲は 10 kHz から 655.35 MHz。
 pub const DTD_MAX_PIXEL_KHZ: u32 = 0xffff * 10;
+
+/// Type VII の timing が表せる pixel clock の上限（kHz）。DisplayID v2.1a の表 4-18：3 バイトに
+/// 1 kHz 単位で「値 − 1」を書き、範囲は 0.001 から 16 777.216 MP/s。
+pub const TYPE7_MAX_PIXEL_KHZ: u32 = 0x0100_0000;
+
+/// range limits の記述子が表せる最も高い拍（Hz）と水平の周波数（kHz）。E-EDID A.2 の表 3.26：
+/// 1 バイトに 1〜255、byte 4 の offset の旗を立てると 256〜510。
+pub const RANGE_MAX: u32 = 510;
 
 /// One display timing, in pixels / lines and kHz of pixel clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +77,12 @@ impl Timing {
         u64::from(self.pixel_khz) * 1_000_000 / tot
     }
 
+    /// 水平の周波数（kHz）を整数に切り上げた値。range limits の上の端に使う。
+    #[must_use]
+    pub fn h_khz_ceil(&self) -> u32 {
+        self.pixel_khz.div_ceil(self.h_total().max(1))
+    }
+
     /// CEA-861 VIC 16: 1920×1080 @ 60 Hz, 148.5 MHz — the default preferred mode.
     #[must_use]
     pub fn cea_1080p60() -> Timing {
@@ -81,56 +101,92 @@ impl Timing {
         }
     }
 
-    /// ★ VESA CVT 1.2 **reduced blanking (v1)** timing for `w`×`h` at `hz` — what a size that is
-    /// not a CEA mode (a QEMU window) is presented as. Returns `None` for sizes outside what an
-    /// EDID detailed timing can carry (12-bit active, 16-bit pixel clock in 10 kHz units).
+    /// ★ VESA CVT v2.1 の **RB Timing v2** の `w`×`h`・`hz` Hz のタイミング（§4.2 の式。video-optimized
+    /// でなく、VBlank は既定の最小の 460 us）— CEA のモードでない大きさ（QEMU の窓、`xres`・`yres`）を
+    /// これで申告する。
+    ///
+    /// - HBlank は 80 画素、HSync は 32 画素、横の front porch は 8 画素、back porch は 40 画素（§2.3 の 4・5）。
+    /// - VBlank は 460 us を超える最初の整数の線数で、15 線（front porch 1、VSync 8、back porch 6）以上
+    ///   （§4.2.2 の 5〜8）。VSync は 8 線、縦の back porch は 6 線、front porch は残り（§2.3 の 7）。
+    /// - pixel clock は 0.001 MHz に切り下げる（§4.2.2 の 14）。
+    ///
+    /// 縦横が 64..=4095 の外（基本ブロックの DTD の 12 ビット）、`hz` が [`crate::pace::MIN_HZ`] 未満か、
+    /// 1 周期が 460 us 以下、pixel clock が Type VII の上限を超える時は `None`。
     #[must_use]
-    pub fn cvt_rb(w: u32, h: u32, hz: u32) -> Option<Timing> {
-        if !(64..=4095).contains(&w) || !(64..=4095).contains(&h) || !(24..=120).contains(&hz) {
+    pub fn cvt_rb2(w: u32, h: u32, hz: u32) -> Option<Timing> {
+        const H_BLANK: u32 = 80;
+        const H_SYNC: u32 = 32;
+        const H_FRONT: u32 = 8;
+        const MIN_V_BLANK_US: u64 = 460;
+        const V_SYNC: u32 = 8;
+        const V_BACK: u32 = 6;
+        const MIN_V_FRONT: u32 = 1;
+        if !(64..=4095).contains(&w) || !(64..=4095).contains(&h) || hz < crate::pace::MIN_HZ {
             return None;
         }
-        // CVT RB v1 constants.
-        const RB_H_BLANK: u32 = 160;
-        const RB_H_SYNC: u32 = 32;
-        const RB_MIN_V_BLANK_US: f64 = 460.0;
-        const RB_V_FPORCH: u32 = 3;
-        const MIN_V_BPORCH: u32 = 6;
-        const CLOCK_STEP_KHZ: f64 = 250.0;
-        let w = w & !7; // CVT character cell = 8
-        let v_sync = match (w * 1000).checked_div(h)? {
-            // aspect → vsync width (CVT table)
-            1333 => 4,        // 4:3
-            1777 | 1778 => 5, // 16:9
-            1600 => 6,        // 16:10
-            1250 => 7,        // 5:4
-            _ => 10,
-        };
-        let h_period_est = ((1_000_000.0 / f64::from(hz)) - RB_MIN_V_BLANK_US) / f64::from(h);
-        let vbi_lines = (RB_MIN_V_BLANK_US / h_period_est).floor() as u32 + 1;
-        let v_blank = vbi_lines.max(RB_V_FPORCH + v_sync + MIN_V_BPORCH);
-        let v_total = h + v_blank;
-        let h_total = w + RB_H_BLANK;
-        let pixel_khz =
-            ((f64::from(hz) * f64::from(v_total) * f64::from(h_total) / 1000.0 / CLOCK_STEP_KHZ)
-                .floor()
-                * CLOCK_STEP_KHZ) as u32;
-        if pixel_khz > DTD_MAX_PIXEL_KHZ {
+        // H_PERIOD_EST = (1e6 / hz − 460) / h（us）。VBI_LINES = ROUNDUP(460 / H_PERIOD_EST)
+        //              = ROUNDUP(460·h·hz / (1e6 − 460·hz))
+        let den = 1_000_000u64.checked_sub(MIN_V_BLANK_US * u64::from(hz))?;
+        if den == 0 {
+            return None;
+        }
+        let vbi = (MIN_V_BLANK_US * u64::from(h) * u64::from(hz)).div_ceil(den);
+        let v_blank = u32::try_from(vbi).ok()?.max(MIN_V_FRONT + V_SYNC + V_BACK);
+        let v_total = u64::from(h + v_blank);
+        let h_total = u64::from(w + H_BLANK);
+        // ACT_PIXEL_FREQ = 0.001 × ROUNDDOWN(hz · TOTAL_V_LINES · TOTAL_PIXELS / 1e6 / 0.001) MHz
+        let pixel_khz = u32::try_from(u64::from(hz) * v_total * h_total / 1000).ok()?;
+        if pixel_khz == 0 || pixel_khz > TYPE7_MAX_PIXEL_KHZ {
             return None;
         }
         Some(Timing {
             h_active: w,
-            h_front: 48,
-            h_sync: RB_H_SYNC,
-            h_back: RB_H_BLANK - 48 - RB_H_SYNC,
+            h_front: H_FRONT,
+            h_sync: H_SYNC,
+            h_back: H_BLANK - H_FRONT - H_SYNC,
             v_active: h,
-            v_front: RB_V_FPORCH,
-            v_sync,
-            v_back: v_blank - RB_V_FPORCH - v_sync,
+            v_front: v_blank - V_SYNC - V_BACK,
+            v_sync: V_SYNC,
+            v_back: V_BACK,
             pixel_khz,
             h_pos: true,
             v_pos: false,
         })
     }
+
+    /// detailed timing descriptor に書けるか（[`dtd`] が受けるか）。
+    #[must_use]
+    pub fn fits_dtd(&self) -> bool {
+        dtd(self, (0, 0)).is_ok()
+    }
+}
+
+/// `w` x `h` の `hz` Hz のタイミング：1920x1080@60 は CEA のモード、それ以外は CVT の RB v2。
+fn timing_at(w: u32, h: u32, hz: u32) -> Option<Timing> {
+    if (w, h, hz) == (1920, 1080, 60) {
+        Some(Timing::cea_1080p60())
+    } else {
+        Timing::cvt_rb2(w, h, hz)
+    }
+}
+
+/// ★ EDID に書く形の `w` x `h`・`hz` Hz のタイミング：pixel clock を 10 kHz に切り下げて DTD に収まれば
+/// その形（基本ブロックの DTD）、収まらなければ 1 kHz の形のまま（DisplayID の Type VII）。
+fn authored(w: u32, h: u32, hz: u32) -> Option<Timing> {
+    let t = timing_at(w, h, hz)?;
+    let d = Timing {
+        pixel_khz: t.pixel_khz / 10 * 10,
+        ..t
+    };
+    Some(if d.fits_dtd() { d } else { t })
+}
+
+/// ★ 60 Hz を超える目標 `target` で、`w` x `h` が `max_pixel_khz` に収まる最も高い rate（`target` から
+/// 61 まで）のタイミング。収まる rate が無ければ `None`。
+fn fastest_fit(w: u32, h: u32, target: u32, max_pixel_khz: u32) -> Option<Timing> {
+    (61..=target)
+        .rev()
+        .find_map(|hz| authored(w, h, hz).filter(|t| t.pixel_khz <= max_pixel_khz))
 }
 
 /// Which digital interface the EDID declares (E-EDID 1.4 byte 20, bits 3:0).
@@ -147,7 +203,8 @@ pub enum Interface {
 /// ★ What the virtual monitor is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Monitor {
-    /// The preferred (first detailed) timing.
+    /// The preferred timing：DTD に収まれば基本ブロックの 1 番目の DTD、収まらなければ DisplayID の
+    /// Type VII の timing（[`Monitor::edid`]）。
     pub preferred: Timing,
     /// The interface the EDID declares.
     pub interface: Interface,
@@ -159,14 +216,14 @@ pub struct Monitor {
     /// `GET_PCLK_LIMIT` の答えと EDID の range limits になり、優先モードはこれを超えない。
     pub max_pixel_khz: u32,
     /// ★ `display-max-fps` (`crate::pace`): the cap, in Hz — the range-limits descriptor's maximum
-    /// vertical rate (75 unset, D5: today's byte), and below 60 no 60 Hz mode is listed at all.
+    /// vertical rate (75 unset, D5), and below 60 no 60 Hz mode is listed at all.
     pub cap_hz: u32,
 }
 
 /// ★ QEMU のデバイスのプロパティで決まる仮想モニターの設定。どれも 0 が未設定。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MonitorConfig {
-    /// `display-max-fps`（Hz、[`crate::pace`]）。
+    /// `display-max-fps`（Hz、[`crate::pace`]）：優先モードの拍で、垂直の空白の上限。
     pub max_fps: u32,
     /// `xres`：優先モードの幅。`yres` と組で与える。未設定は [`DEFAULT_SIZE`] の幅。
     pub xres: u32,
@@ -190,81 +247,55 @@ impl MonitorConfig {
 
     /// ★ 接続口の上限に依らない断り。realize が何かを開く前に呼ぶ。`display` は `display=on` か。
     /// `display-max-fps` は [`crate::pace::check`] が断る。`xres`・`yres` は、片方だけの時、
-    /// `display=on` が無い時、幅が 8 の倍数でない時（CVT の文字セルは 8 画素で、`Timing::cvt_rb` は
-    /// 幅を 8 の倍数に切り下げる。指定と違う大きさを黙って出さない）、その大きさの CVT reduced
-    /// blanking のタイミングが作れない時（detailed timing descriptor の 12 ビットの画素数を超える時など）、
-    /// 画素数がコンソールの受ける最大のフレーム（[`crate::scanout::MAX_PIXELS`]）を超える時に断る。
+    /// `display=on` が無い時、画素数がコンソールの受ける最大のフレーム（[`crate::scanout::MAX_PIXELS`]）を
+    /// 超える時、その大きさと拍の CVT RB v2 のタイミングが作れない時（縦横が 4095 を超える時など）に断る。
     ///
     /// # Errors
     /// 断りの理由。プロパティの名前を含む。
     pub fn check(&self, display: bool) -> Result<(), String> {
         crate::pace::check(display, self.max_fps)?;
-        let (x, y) = (self.xres, self.yres);
-        if (x, y) == (0, 0) {
-            return Ok(());
+        let (x, y) = self.size();
+        if (self.xres, self.yres) != (0, 0) {
+            if self.xres == 0 || self.yres == 0 {
+                return Err(format!(
+                    "xres={} yres={}：二つとも与えるか、二つとも与えない（0 は未設定で {}x{}）",
+                    self.xres, self.yres, DEFAULT_SIZE.0, DEFAULT_SIZE.1
+                ));
+            }
+            if !display {
+                return Err(format!(
+                    "xres={x} yres={y} には display=on が要る（仮想モニターの優先モードの大きさ）"
+                ));
+            }
+            if u64::from(x) * u64::from(y) > crate::scanout::MAX_PIXELS {
+                return Err(format!(
+                    "xres={x} yres={y}：画素数が、コンソールが受ける最大のフレーム \
+                     （kf_disp::scanout::MAX_PIXELS = {} 画素、3840x2160）を超える",
+                    crate::scanout::MAX_PIXELS
+                ));
+            }
         }
-        if x == 0 || y == 0 {
+        let hz = crate::pace::preferred_hz(self.max_fps, 0);
+        if authored(x, y, hz).is_none() {
             return Err(format!(
-                "xres={x} yres={y}：二つとも与えるか、二つとも与えない（0 は未設定で {}x{}）",
-                DEFAULT_SIZE.0, DEFAULT_SIZE.1
-            ));
-        }
-        if !display {
-            return Err(format!(
-                "xres={x} yres={y} には display=on が要る（仮想モニターの優先モードの大きさ）"
-            ));
-        }
-        if x % 8 != 0 {
-            return Err(format!(
-                "xres={x} が 8 の倍数でない：CVT reduced blanking のモードの幅は 8 画素の文字セルの \
-                 整数倍で、{x} は {} になる",
-                x & !7
-            ));
-        }
-        if u64::from(x) * u64::from(y) > crate::scanout::MAX_PIXELS {
-            return Err(format!(
-                "xres={x} yres={y}：画素数が、コンソールが受ける最大のフレーム \
-                 （kf_disp::scanout::MAX_PIXELS = {} 画素、3840x2160）を超える",
-                crate::scanout::MAX_PIXELS
-            ));
-        }
-        let hz = crate::pace::preferred_hz(self.max_fps, 0).min(60);
-        if timing_at(x, y, hz).is_none() {
-            return Err(format!(
-                "xres={x} yres={y}：この大きさの CVT reduced blanking のモードは、EDID の detailed \
-                 timing descriptor で表せない（画素数は 12 ビット、pixel clock は {DTD_MAX_PIXEL_KHZ} kHz まで）"
+                "xres={x} yres={y} display-max-fps={}：この大きさと {hz} Hz の CVT RB v2 のタイミングが作れない \
+                 （画素数は基本ブロックの detailed timing descriptor の 12 ビットまで、1 周期は CVT の最小の \
+                 VBlank の 460 us より長い）",
+                self.max_fps
             ));
         }
         Ok(())
     }
 }
 
-/// `w` x `h` の `hz` Hz のタイミング：1920x1080@60 は CEA のモード、それ以外は CVT reduced blanking。
-fn timing_at(w: u32, h: u32, hz: u32) -> Option<Timing> {
-    if (w & !7, h, hz) == (1920, 1080, 60) {
-        Some(Timing::cea_1080p60())
-    } else {
-        Timing::cvt_rb(w, h, hz)
-    }
-}
-
-/// ★ 60 Hz を超える目標 `target` で、`w` x `h` が `max_pixel_khz` に収まる最も高い rate（`target` から
-/// 61 まで）のタイミング。収まる rate が無ければ `None`。
-fn fastest_fit(w: u32, h: u32, target: u32, max_pixel_khz: u32) -> Option<Timing> {
-    (61..=target)
-        .rev()
-        .find_map(|hz| timing_at(w, h, hz).filter(|t| t.pixel_khz <= max_pixel_khz))
-}
-
 impl Monitor {
     /// ★ プロパティ（`display-max-fps`・`xres`・`yres`）と接続口の申告から作るモニター。表示モデルと
-    /// GOP の `BootPlan` の両方がこれを読む。大きさは指定どおりで、縮めない。rate は
-    /// [`crate::pace::preferred_hz`]（未設定なら 60、上限を超えない）で、60 を超える目標では、大きさが
-    /// 接続口に収まる最も高い rate を取る（[`Monitor::for_window`] と同じ規則）。
+    /// GOP の `BootPlan` の両方がこれを読む。大きさも拍も指定どおりで、縮めも下げもしない。拍は
+    /// [`crate::pace::preferred_hz`]（未設定なら 60）。
     ///
     /// # Errors
-    /// [`MonitorConfig::check`] の断りと、60 Hz（上限が 60 未満ならその rate）でも優先モードの pixel
-    /// clock が接続口の上限を超える時。
+    /// [`MonitorConfig::check`] の断りと、優先モードの pixel clock が接続口の上限を超える時（その大きさで
+    /// 収まる最も高い拍を添える）。
     pub fn configured(
         cfg: &MonitorConfig,
         caps: &crate::connector::ConnectorCaps,
@@ -272,31 +303,32 @@ impl Monitor {
         cfg.check(true)?;
         let (w, h) = cfg.size();
         let target = crate::pace::preferred_hz(cfg.max_fps, 0);
-        let slow = target.min(60);
-        let timing = match fastest_fit(w, h, target, caps.max_pixel_khz) {
-            Some(t) => t,
-            None => {
-                let t = timing_at(w, h, slow).ok_or_else(|| {
-                    format!("xres={w} yres={h}：{slow} Hz のタイミングが作れない")
-                })?;
-                if t.pixel_khz > caps.max_pixel_khz {
-                    return Err(format!(
-                        "xres={w} yres={h}：{slow} Hz のモードの pixel clock {} kHz が、接続口の上限 \
-                         {} kHz（TMDS の link は {:?}）を超える",
-                        t.pixel_khz, caps.max_pixel_khz, caps.link
-                    ));
-                }
-                t
-            }
-        };
-        Ok(Monitor {
+        let timing = authored(w, h, target)
+            .ok_or_else(|| format!("xres={w} yres={h}：{target} Hz のタイミングが作れない"))?;
+        if timing.pixel_khz > caps.max_pixel_khz {
+            let best = (crate::pace::MIN_HZ..target)
+                .rev()
+                .find(|hz| authored(w, h, *hz).is_some_and(|t| t.pixel_khz <= caps.max_pixel_khz));
+            return Err(format!(
+                "xres={w} yres={h} display-max-fps={}：{target} Hz のモードの pixel clock {} kHz が、接続口の上限 \
+                 {} kHz（TMDS の link は {:?}）を超える。この大きさで収まる最も高い拍は {}",
+                cfg.max_fps,
+                timing.pixel_khz,
+                caps.max_pixel_khz,
+                caps.link,
+                best.map_or_else(|| "無い".to_string(), |hz| format!("{hz} Hz"))
+            ));
+        }
+        let m = Monitor {
             preferred: timing,
             interface: Interface::Dvi,
             name: "kayfabe".to_string(),
             serial: 1,
             max_pixel_khz: caps.max_pixel_khz,
             cap_hz: crate::pace::cap_hz(cfg.max_fps),
-        })
+        };
+        m.edid()?;
+        Ok(m)
     }
 
     /// ★ Display step 3c: the monitor for a host window of `w` x `h` at `mhz` millihertz (0:
@@ -304,12 +336,11 @@ impl Monitor {
     /// ([`crate::connector::ConnectorCaps::max_pixel_khz`]), under the `display-max-fps` property
     /// `cfg_hz` (0 unset). The size is clamped to 640..=3840 x 480..=2160; the refresh is
     /// [`crate::pace::preferred_hz`] (60 with neither, never above the cap); 1920x1080@60 is the CEA
-    /// mode, anything else CVT reduced blanking.
+    /// mode, anything else CVT RB v2.
     ///
     /// ★ 60 Hz を超える目標では、大きさでなく rate を下げる：目標から 61 までで、その大きさが上限に
-    /// 収まる最も高い rate を取る（single link の 165 MHz の下では、1080p は 71 Hz・164 750 kHz まで）。
-    /// 収まる rate が無い時だけ、60 Hz で、上限に収まるまで縦横比を保って縮める（残りは broker が拡大
-    /// 縮小する）。上限が 60 を許す時、EDID の 2 つ目のモードは 1920x1080@60。
+    /// 収まる最も高い rate を取る。収まる rate が無い時だけ、60 Hz で、上限に収まるまで縦横比を保って
+    /// 縮める（残りは broker が拡大縮小する）。上限が 60 を許す時、EDID の 2 つ目のモードは 1920x1080@60。
     #[must_use]
     pub fn for_window(w: u32, h: u32, mhz: u32, max_pixel_khz: u32, cfg_hz: u32) -> Monitor {
         let target = crate::pace::preferred_hz(cfg_hz, mhz);
@@ -320,7 +351,7 @@ impl Monitor {
                 let hz = target.min(60);
                 let (mut w, mut h) = (w, h);
                 loop {
-                    match timing_at(w, h, hz) {
+                    match authored(w, h, hz) {
                         Some(t) if t.pixel_khz <= max_pixel_khz || w <= 640 || h <= 480 => break t,
                         _ => {
                             // 15/16 per step keeps the aspect ratio within a pixel
@@ -342,8 +373,8 @@ impl Monitor {
     }
 
     /// ★ [`Monitor::edid`] の FNV-1a 64。realize とモニターを作り直すたびにログに出し、ゲストに渡した
-    /// EDID をログだけで判定できるようにする（プロパティを与えない時は `0xf54c_d5f0_1829_32f9`。試験で
-    /// 固定してある）。EDID が作れない時は `None`。
+    /// EDID をログだけで判定できるようにする（プロパティを与えない時の値は試験で固定してある）。EDID が
+    /// 作れない時は `None`。
     #[must_use]
     pub fn edid_fnv(&self) -> Option<u64> {
         self.edid().ok().map(|e| {
@@ -353,11 +384,39 @@ impl Monitor {
         })
     }
 
-    /// ★ The EDID base block (128 bytes, checksummed).
+    /// ★ 基本ブロックの 1 番目の DTD：優先モードが DTD に収まればそれ、収まらなければ同じ大きさで DTD に
+    /// 収まる最も高い拍（優先モードの拍から [`crate::pace::MIN_HZ`] まで）のモード。NVKMS が好みのモードの
+    /// 印を付けるのはこの DTD だけで（`nvkms-modepool.c:477-494`）、Nocturne の画面の級は好みの大きさで
+    /// 最も高い拍のモードを選ぶ（DisplayID の Type VII の優先モード）。
     ///
     /// # Errors
-    /// A preferred timing that a detailed timing descriptor cannot express.
-    pub fn edid(&self) -> Result<[u8; EDID_BLOCK], String> {
+    /// その大きさのモードが、どの拍でも DTD に収まらない時。
+    pub fn base_timing(&self) -> Result<Timing, String> {
+        let p = &self.preferred;
+        if p.fits_dtd() {
+            return Ok(*p);
+        }
+        let top = u32::try_from(p.refresh_mhz() / 1000).unwrap_or(u32::MAX);
+        (crate::pace::MIN_HZ..=top)
+            .rev()
+            .find_map(|hz| authored(p.h_active, p.v_active, hz).filter(Timing::fits_dtd))
+            .ok_or_else(|| {
+                format!(
+                    "{}x{}：どの拍のモードも detailed timing descriptor に収まらない",
+                    p.h_active, p.v_active
+                )
+            })
+    }
+
+    /// ★ The EDID: the base block (128 bytes, checksummed), and — when the preferred timing does not
+    /// fit a detailed timing descriptor — one DisplayID 2.x extension block carrying it as a Type VII
+    /// timing (256 bytes in all).
+    ///
+    /// # Errors
+    /// A size no detailed timing descriptor can carry at any rate.
+    pub fn edid(&self) -> Result<Vec<u8>, String> {
+        let base = self.base_timing()?;
+        let extra = (base != self.preferred).then_some(self.preferred);
         let mut e = [0u8; EDID_BLOCK];
         e[0..8].copy_from_slice(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
         // Manufacturer "KFB": 5-bit letters, 'A' = 1, big-endian word.
@@ -402,43 +461,114 @@ impl Monitor {
         for (i, s) in std_timings.iter().enumerate() {
             e[38 + 2 * i..40 + 2 * i].copy_from_slice(s);
         }
-        e[54..72].copy_from_slice(&dtd(&self.preferred)?);
-        // range limits: 24..cap Hz vertical (75 unset), 15..160 kHz horizontal, max pixel clock
-        // (10 MHz units)
-        let max_10mhz = u8::try_from(self.max_pixel_khz.div_ceil(10_000)).unwrap_or(255);
-        let max_v = u8::try_from(self.cap_hz.clamp(24, 75)).unwrap_or(75);
-        e[72..90].copy_from_slice(&[
-            0, 0, 0, 0xfd, 0, 24, max_v, 15, 160, max_10mhz, 0x00, 0x0a, 0x20, 0x20, 0x20, 0x20,
-            0x20, 0x20,
-        ]);
+        // DTD の像の大きさ（mm）は表示の大きさ：どのモードも画面いっぱいに出す（E-EDID A.2 の表 3.21 の
+        // 注 18.1。byte 21・22 の cm と同じ寸法）
+        let mm = (
+            self.preferred.h_active * 254 / 960,
+            self.preferred.v_active * 254 / 960,
+        );
+        // ★ 3c: a preferred mode other than 1080p60 keeps 1080p60 as the second detailed timing (a
+        // compositor can always fall back to it)
+        let cea = Timing::cea_1080p60();
+        let second = (sixty && base != cea && cea.pixel_khz <= self.max_pixel_khz).then_some(cea);
+        // range limits（E-EDID A.2 §3.10.3.3、表 3.26）：縦は 24 Hz から上限まで、横は 15 kHz から、
+        // 申告する timing の最も高い水平の周波数まで。established と standard の timing（DMT の 60 Hz の
+        // 6 つ、最も高い水平の周波数は 1680x1050 の 65.290 kHz、DMT v1r13）は、cap が 60 以上の時だけ
+        // 載り、その時は CEA 1080p60（67.5 kHz）が DTD のどちらかにあるので、DTD と Type VII の timing
+        // だけで上の端が決まる。表 3.26 の注 7 は、申告する全部の timing が範囲に入ることを求める：
+        // 範囲が記述子で表せない時（510 Hz・510 kHz を超える時）は、記述子を置かない（E-EDID 1.4 では
+        // 任意で、連続周波数の bit（byte 24 の bit 0）は 0）。連続周波数でないので byte 10 は 01h
+        // （Range Limits Only、表 3.26 の注 3・4）
+        let max_h = [Some(base), second, extra]
+            .iter()
+            .flatten()
+            .map(Timing::h_khz_ceil)
+            .max()
+            .unwrap_or(0);
+        let max_v = self.cap_hz.max(24);
+        let max_10mhz = self.max_pixel_khz.div_ceil(10_000);
+        let range = match (
+            range_byte(max_v),
+            range_byte(max_h),
+            u8::try_from(max_10mhz),
+        ) {
+            (Some((v_flag, v)), Some((h_flag, hb)), Ok(clk)) => Some([
+                0,
+                0,
+                0,
+                0xfd,
+                (v_flag << 1) | (h_flag << 3),
+                24,
+                v,
+                15,
+                hb,
+                clk,
+                0x01,
+                0x0a,
+                0x20,
+                0x20,
+                0x20,
+                0x20,
+                0x20,
+                0x20,
+            ]),
+            _ => None,
+        };
         let mut name = [0x20u8; 13];
         let n = self.name.as_bytes();
         let used = n.len().min(12);
         name[..used].copy_from_slice(&n[..used]);
         name[used] = 0x0a;
-        e[90..95].copy_from_slice(&[0, 0, 0, 0xfc, 0]);
-        e[95..108].copy_from_slice(&name);
-        // ★ 3c: a preferred mode other than 1080p60 keeps 1080p60 as the second detailed timing (a
-        // compositor can always fall back to it); otherwise the dummy descriptor
-        let cea = Timing::cea_1080p60();
-        if sixty && self.preferred != cea && cea.pixel_khz <= self.max_pixel_khz {
-            e[108..126].copy_from_slice(&dtd(&cea)?);
-        } else {
-            e[108..126].copy_from_slice(&[0, 0, 0, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let mut name_desc = [0u8; 18];
+        name_desc[3] = 0xfc;
+        name_desc[5..18].copy_from_slice(&name);
+        // 18 バイトの記述子の順（E-EDID A.2 §3.10 の要件 3・4）：好みのモードの DTD、ほかの DTD、display
+        // descriptor、残りは dummy descriptor
+        let mut slots = vec![dtd(&base, mm)?];
+        if let Some(t) = second {
+            slots.push(dtd(&t, mm)?);
         }
-        e[126] = 0; // no extension blocks
-        let sum = e[..127].iter().fold(0u8, |a, b| a.wrapping_add(*b));
-        e[127] = 0u8.wrapping_sub(sum);
-        Ok(e)
+        slots.extend(range);
+        slots.push(name_desc);
+        slots.resize(4, DUMMY_DESCRIPTOR);
+        for (i, d) in slots.iter().enumerate() {
+            e[54 + 18 * i..72 + 18 * i].copy_from_slice(d);
+        }
+        e[126] = u8::from(extra.is_some()); // extension blocks
+        e[127] = checksum(&e[..127]);
+        let mut out = e.to_vec();
+        if let Some(t) = extra {
+            out.extend_from_slice(&displayid_block(&t)?);
+        }
+        Ok(out)
     }
 }
 
-/// An 18-byte detailed timing descriptor.
-fn dtd(t: &Timing) -> Result<[u8; 18], String> {
+/// The dummy descriptor (E-EDID A.2 §3.10.3.11, tag 10h).
+const DUMMY_DESCRIPTOR: [u8; 18] = [0, 0, 0, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+/// The byte that makes `bytes` sum to 0 modulo 256.
+fn checksum(bytes: &[u8]) -> u8 {
+    0u8.wrapping_sub(bytes.iter().fold(0u8, |a, b| a.wrapping_add(*b)))
+}
+
+/// range limits の記述子の 1 つの値：`(offset の旗, バイト)`。1〜255 はそのまま、256〜510 は +255 の
+/// offset の旗を立てて値 − 255（E-EDID A.2 の表 3.26 の byte 4〜8）。0 と 510 を超える値は `None`。
+fn range_byte(v: u32) -> Option<(u8, u8)> {
+    match v {
+        1..=255 => Some((0, u8::try_from(v).ok()?)),
+        256..=RANGE_MAX => Some((1, u8::try_from(v - 255).ok()?)),
+        _ => None,
+    }
+}
+
+/// An 18-byte detailed timing descriptor whose addressable image is `mm` (width, height) millimetres.
+fn dtd(t: &Timing, mm: (u32, u32)) -> Result<[u8; 18], String> {
     let clk = t.pixel_khz / 10;
     let h_blank = t.h_front + t.h_sync + t.h_back;
     let v_blank = t.v_front + t.v_sync + t.v_back;
     let fits = clk > 0
+        && t.pixel_khz % 10 == 0
         && clk <= DTD_MAX_PIXEL_KHZ / 10
         && t.h_active <= 0xfff
         && h_blank <= 0xfff
@@ -469,15 +599,142 @@ fn dtd(t: &Timing) -> Result<[u8; 18], String> {
         | (((t.h_sync >> 8) & 3) << 4)
         | (((t.v_front >> 4) & 3) << 2)
         | ((t.v_sync >> 4) & 3)) as u8;
-    // image size in mm (96 DPI)
-    let hmm = t.h_active * 254 / 960;
-    let vmm = t.v_active * 254 / 960;
+    let (hmm, vmm) = (mm.0.min(0xfff), mm.1.min(0xfff));
     d[12] = b(hmm);
     d[13] = b(vmm);
     d[14] = (((hmm >> 8) & 0xf) << 4) as u8 | ((vmm >> 8) & 0xf) as u8;
     // digital separate sync, polarities
     d[17] = 0x18 | if t.v_pos { 0x04 } else { 0 } | if t.h_pos { 0x02 } else { 0 };
     Ok(d)
+}
+
+/// The DisplayID 2.x extension block's Display Product Primary Use Case: 2h, "none of the listed
+/// primary use cases; generic display" (DisplayID v2.1a 表 2-3、§2.1).
+const DISPLAYID_USE_CASE_GENERIC: u8 = 0x02;
+
+/// CIE 1931 の座標を、DisplayID の 12 ビットの 2 進の小数にする（DisplayID v2.1a §4.2.4.3：最上位の
+/// bit が 2^-1、最下位の bit が 2^-12。表 4-12 の例 0.610 → 2499 は最も近い値への丸め）。座標は千分の一。
+fn fraction12(milli: u32) -> u32 {
+    (milli * 4096 + 500) / 1000
+}
+
+/// ★ DisplayID 2.x の EDID の拡張ブロック（128 バイト）：優先モード `t` を Type VII の timing で言う。
+///
+/// - 枠（DisplayID v2.1a §2.1）：タグ 70h、版 20h、section のバイト数 79h（121）、Primary Use Case 2h、
+///   Extension Count 0、データブロック、残りは 0 で埋め、section の checksum、EDID の拡張ブロックの
+///   checksum（タグの 70h だけが残るので 90h）。
+/// - 必須のデータブロック（表 3-1、display device）：Display Parameters（21h、§4.2）と Type VII（22h、
+///   §4.3.1）。音声も HDR も 4:2:0 も申告しないので、ほかは要らない。
+fn displayid_block(t: &Timing) -> Result<[u8; EDID_BLOCK], String> {
+    let le16 = |v: u32| -> Result<[u8; 2], String> {
+        u16::try_from(v)
+            .map(u16::to_le_bytes)
+            .map_err(|_| format!("timing {t:?} does not fit a Type VII descriptor"))
+    };
+    // 1..=65 536 を「値 − 1」で書く欄（表 4-18）
+    let minus1 = |v: u32| -> Result<[u8; 2], String> {
+        v.checked_sub(1)
+            .ok_or_else(|| format!("timing {t:?}: a zero field"))
+            .and_then(le16)
+    };
+    let mut b = [0u8; EDID_BLOCK];
+    b[0] = 0x70;
+    b[1] = 0x20;
+    b[2] = 121;
+    b[3] = DISPLAYID_USE_CASE_GENERIC;
+    b[4] = 0;
+    let mut at = 5;
+    // Display Parameters（表 4-7、Block Revision 0、Image Size Multiplier 0 で 0.1 mm 単位）
+    let mut p = [0u8; 32];
+    p[0] = 0x21;
+    p[1] = 0x00;
+    p[2] = 0x1d;
+    // 画面の大きさ：基本ブロックの DTD と同じく 96 DPI と見なした寸法（0.1 mm、最も近い値）
+    let tenth_mm = |px: u32| (px * 254 + 48) / 96;
+    p[3..5].copy_from_slice(&le16(tenth_mm(t.h_active))?);
+    p[5..7].copy_from_slice(&le16(tenth_mm(t.v_active))?);
+    // native の画素数（表 4-9）
+    p[7..9].copy_from_slice(&le16(t.h_active)?);
+    p[9..11].copy_from_slice(&le16(t.v_active)?);
+    // Feature Support Flags（表 4-10）：Scan Orientation 0、色は CIE 1931 の (x, y)、bit 7 = 1（表示に
+    // 組み込みのスピーカーは無い）
+    p[11] = 0x80;
+    // sRGB の原色と白色点（基本ブロックの byte 25〜34 と同じ色）：R (0.640, 0.330)、G (0.300, 0.600)、
+    // B (0.150, 0.060)、白 (0.3127, 0.3290)。座標の 3 バイト（表 4-11）：x[7:0]、x[11:8] | y[3:0] << 4、
+    // y[11:4]
+    for (i, (x, y)) in [(640, 330), (300, 600), (150, 60)]
+        .into_iter()
+        .map(|(x, y)| (fraction12(x), fraction12(y)))
+        .chain(core::iter::once((
+            (3127 * 4096 + 5000) / 10_000,
+            (3290 * 4096 + 5000) / 10_000,
+        )))
+        .enumerate()
+    {
+        let o = 12 + 3 * i;
+        p[o] = (x & 0xff) as u8;
+        p[o + 1] = (((x >> 8) & 0xf) | ((y & 0xf) << 4)) as u8;
+        p[o + 2] = ((y >> 4) & 0xff) as u8;
+    }
+    // 輝度の 3 つの欄は「情報なし」の −0（IEEE 754 の半精度の 8000h、表 4-13）
+    for o in [24, 26, 28] {
+        p[o..o + 2].copy_from_slice(&0x8000u16.to_le_bytes());
+    }
+    // Native Color Depth 8 bpc（010b）、技術は言わない（表 4-14）。基本ブロックの byte 20 と同じ深さ
+    p[30] = 0x02;
+    // Native Gamma EOTF：(2.2 × 100) − 100 = 120（表 4-15）。基本ブロックの byte 23 と同じ
+    p[31] = 120;
+    b[at..at + p.len()].copy_from_slice(&p);
+    at += p.len();
+    // Type VII（表 4-17、Block Revision 1：byte 3 の bit 7 が好みの timing の印。§4.3 の注は、少なくとも
+    // 一つの timing を好みと示すことを求め、Revision 2 ではこの bit が 4:2:0 の印に替わる。1 つの記述子は
+    // 20 バイト、DSC pass-through の bit は 0）
+    let mut d = [0u8; 23];
+    d[0] = 0x22;
+    d[1] = 0x01;
+    d[2] = 20;
+    let clk = t
+        .pixel_khz
+        .checked_sub(1)
+        .filter(|c| *c < TYPE7_MAX_PIXEL_KHZ)
+        .ok_or_else(|| format!("timing {t:?} does not fit a Type VII descriptor"))?;
+    d[3..6].copy_from_slice(&clk.to_le_bytes()[..3]);
+    // Timing Options：縦横比（表 4-18 の byte 3 の 3:0）、順次走査、mono、bit 7 は好みの timing
+    let (w, h) = (t.h_active, t.v_active);
+    d[6] = 0x80 | [
+        (1, 1, 0x0),
+        (5, 4, 0x1),
+        (4, 3, 0x2),
+        (15, 9, 0x3),
+        (16, 9, 0x4),
+        (16, 10, 0x5),
+        (64, 27, 0x6),
+        (256, 135, 0x7),
+    ]
+    .into_iter()
+    .find(|(a, c, _)| w * c == h * a)
+    .map_or(0x8, |(_, _, code)| code);
+    let h_blank = t.h_front + t.h_sync + t.h_back;
+    let v_blank = t.v_front + t.v_sync + t.v_back;
+    d[7..9].copy_from_slice(&minus1(w)?);
+    d[9..11].copy_from_slice(&minus1(h_blank)?);
+    // front porch は 15 ビット（1..=32 768）、byte の bit 7 は極性
+    if t.h_front > 0x8000 || t.v_front > 0x8000 {
+        return Err(format!("timing {t:?} does not fit a Type VII descriptor"));
+    }
+    d[11..13].copy_from_slice(&minus1(t.h_front)?);
+    d[12] |= if t.h_pos { 0x80 } else { 0 };
+    d[13..15].copy_from_slice(&minus1(t.h_sync)?);
+    d[15..17].copy_from_slice(&minus1(h)?);
+    d[17..19].copy_from_slice(&minus1(v_blank)?);
+    d[19..21].copy_from_slice(&minus1(t.v_front)?);
+    d[20] |= if t.v_pos { 0x80 } else { 0 };
+    d[21..23].copy_from_slice(&minus1(t.v_sync)?);
+    b[at..at + d.len()].copy_from_slice(&d);
+    // section の checksum は版の byte（1）から checksum の前（125）まで、EDID の checksum はブロック全体
+    b[126] = checksum(&b[1..126]);
+    b[127] = checksum(&b[..127]);
+    Ok(b)
 }
 
 /// 試験用：表のある版（615.78.08）の接続口で、プロパティを与えないモニター。

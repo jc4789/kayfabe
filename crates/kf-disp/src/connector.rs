@@ -2,9 +2,16 @@
 //! clock の上限。
 //!
 //! 上限は、kayfabe がゲストへ申告している値だけから決める：capability の頁の head の `PCLK_MAX` と
-//! SOR の `TMDS_MAX`（`crate::caps`）、`OR_GET_INFO` と `DFP_GET_INFO` で答える link の種類、EDID の
-//! detailed timing descriptor が表せる pixel clock（[`crate::edid::DTD_MAX_PIXEL_KHZ`]）。ゲストの
-//! NVKMS は、この上限を `GET_PCLK_LIMIT` の答えと EDID の range limits で受け取る。
+//! SOR の `TMDS_MAX`（`crate::caps`）、`OR_GET_INFO` と `DFP_GET_INFO` で答える link の種類。ゲストの
+//! NVKMS は、この上限を `GET_PCLK_LIMIT` の答えと EDID の range limits で受け取る。EDID の detailed
+//! timing descriptor が表せる pixel clock（[`crate::edid::DTD_MAX_PIXEL_KHZ`]）は接続口の上限ではなく
+//! 記述子の上限で、それを超えるモードは DisplayID の Type VII の timing で申告する（`crate::edid`）。
+//!
+//! ゲストの NVKMS（615.78.08）が dual link の DVI のモードに課す検査は、head の上限
+//! （`nvkms-evo.c:9851`）だけである。DVI の規格の 2 x 165 MHz（`TMDS_DUAL_LINK_PCLK_MAX`、
+//! `nvkms-dpy.c:59`）は `maxPixelClockKHz` に入るが（`nvkms-dpy.c:1026-1028`。KAPI は
+//! `allowDVISpecPClkOverride` を立てない、`nvkms-kapi.c` の `GetDynamicDisplayInfo`）、その値は
+//! 答えに載るだけで、モードの検査には使われない。
 
 use crate::layout::Layouts;
 
@@ -79,9 +86,8 @@ impl ConnectorCaps {
     ///   の上限を出す式、`nvkms-dpy.c:1032-1036`）、single link は `tmds_khz` と
     ///   [`NVKMS_TMDS_SINGLE_LINK_MAX_KHZ`] の小さい方。
     /// - head の上限（NVKMS は、これを超えるモードを断る、`nvkms-evo.c:9851`）。
-    /// - EDID の detailed timing descriptor が表せる上限（[`crate::edid::DTD_MAX_PIXEL_KHZ`]）。
     ///
-    /// この三つの最小。
+    /// この二つの小さい方。
     #[must_use]
     pub fn from_facts(link: TmdsLink, head_khz: u32, tmds_khz: u32) -> ConnectorCaps {
         let link_khz = match link {
@@ -90,7 +96,7 @@ impl ConnectorCaps {
         };
         ConnectorCaps {
             link,
-            max_pixel_khz: link_khz.min(head_khz).min(crate::edid::DTD_MAX_PIXEL_KHZ),
+            max_pixel_khz: link_khz.min(head_khz),
         }
     }
 }
@@ -99,10 +105,10 @@ impl ConnectorCaps {
 mod tests {
     use super::*;
 
-    /// 表のある全部の版：二つの定数があるので dual link。頁の head（1.19 GHz）と SOR の 2 倍
-    /// （1.2 GHz）は DTD の上限（655.35 MHz）より大きいので、上限は DTD の上限になる。
+    /// 表のある全部の版：二つの定数があるので dual link。上限は頁の head（1.19 GHz）と SOR の 2 倍
+    /// （1.2 GHz）の小さい方の 1.19 GHz で、DTD の上限（655.35 MHz）に縛られない。
     #[test]
-    fn every_derived_version_is_dual_link_at_the_dtd_limit() {
+    fn every_derived_version_is_dual_link_at_the_head_limit() {
         for v in [
             "580.65.06",
             "580.94.02",
@@ -113,7 +119,7 @@ mod tests {
         ] {
             let c = ConnectorCaps::for_version(v).expect(v);
             assert_eq!(c.link, TmdsLink::Dual, "{v}");
-            assert_eq!(c.max_pixel_khz, 655_350, "{v}");
+            assert_eq!(c.max_pixel_khz, 1_190_000, "{v}");
             let regs = crate::regs::table_for(v).unwrap();
             assert_eq!(crate::caps::head_pclk_max_khz(regs), Ok(1_190_000), "{v}");
             let classes = crate::class::for_version(v).unwrap();
