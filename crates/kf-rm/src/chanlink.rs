@@ -250,6 +250,13 @@ pub const GR_SET_CTXSW_PREEMPTION_MODE: u32 = 0x2080_1210;
 pub const GR_CTXSW_ZCULL_BIND: u32 = 0x2080_1208;
 /// `NV2080_CTRL_CTXSW_ZCULL_MODE_SEPARATE_BUFFER` — the highest mode (`ctrl2080gr.h:453-455`).
 const ZCULL_MODE_MAX: u32 = 2;
+/// `NV2080_CTRL_CMD_GR_CTXSW_PREEMPTION_BIND` (`ctrl2080gr.h:913-929`) —
+/// `{flags, hClient, hChannel, NvU64 vMemPtrs[BUFFERS_END], gfxpPreemptMode, cilpPreemptMode,
+/// grRouteInfo}`, all `[IN]`; the layout is the guest driver's (`BUFFERS_END` 8, then 9 from 565).
+pub const GR_CTXSW_PREEMPTION_BIND: u32 = 0x2080_1211;
+/// The most buffer slots any measured layout holds (`NV2080_CTRL_CMD_GR_CTXSW_PREEMPTION_BIND_BUFFERS_END`
+/// at 565.57.01 … 620.85.02); a guest layout with more is refused by name.
+pub const PREEMPT_BUFFERS: usize = 9;
 /// `NVA06C_CTRL_CMD_SET_TIMESLICE` (`ctrla06c.h:146-152`): `{NvU64 timesliceUs}`.
 pub const TSG_SET_TIMESLICE: u32 = 0xa06c_0103;
 /// `NV0080_CTRL_CMD_INTERNAL_PERF_CUDA_LIMIT_SET_CONTROL` (`ctrl0080internal.h:76`) — the guest
@@ -725,6 +732,26 @@ pub enum ChanStatement {
         channel: u32,
         /// `flags` (`_FLAGS_CILP` bit 0, `_FLAGS_GFXP` bit 1).
         flags: u32,
+        /// `gfxpPreemptMode`.
+        gfxp: u32,
+        /// `cilpPreemptMode`.
+        cilp: u32,
+    },
+    /// `GR_CTXSW_PREEMPTION_BIND` for the guest's channel or TSG `channel` — the GFXP/CILP
+    /// context-switch buffers' GPU VAs in the channel's VA space, which the twin shares (VA
+    /// identity), and the modes. `[measured kayfabe 2026-12-17]` a guest Vulkan driver (NVK)
+    /// binds them on every graphics channel it creates and fails the device when refused.
+    PreemptionBind {
+        /// `hClient` (the envelope's; the params' must equal it).
+        client: u32,
+        /// `hChannel` — a channel or a TSG handle.
+        channel: u32,
+        /// `flags` (`_FLAGS_CILP` bit 0, `_FLAGS_GFXP` bit 1).
+        flags: u32,
+        /// `vMemPtrs`, the guest layout's slots first, zero after them.
+        buffers: [u64; PREEMPT_BUFFERS],
+        /// The guest layout's slot count.
+        count: u8,
         /// `gfxpPreemptMode`.
         gfxp: u32,
         /// `cilpPreemptMode`.
@@ -1755,6 +1782,20 @@ impl ChannelPolicy {
                     cilp: w(3)?,
                 }
             }
+            GR_CTXSW_PREEMPTION_BIND => {
+                if !self
+                    .abi
+                    .capabilities()
+                    .control(kf_arch::ids::ControlCmd(h.cmd))
+                    .is_permitted()
+                {
+                    return None;
+                }
+                match self.preemption_bind(&h, params) {
+                    Ok(st) => st,
+                    Err((status, why)) => return Some(Self::refusal(status, &why, cmd)),
+                }
+            }
             GR_CTXSW_ZCULL_BIND => {
                 if !self
                     .abi
@@ -2283,6 +2324,91 @@ impl ChannelPolicy {
     }
 
     /// ★ [`SET_SCHED_POLICY`]：この VM の policy の状態（[`SchedPolicy`]）から答える。ホストには送らない。
+    /// `GR_CTXSW_PREEMPTION_BIND` decoded at the guest driver's layout. Another client's channel
+    /// is refused (as `ZCULL_BIND`), a `grRouteInfo` too (one GR, no MIG, as
+    /// `SET_CTXSW_PREEMPTION_MODE`); the VAs and the modes are the host RM's to validate.
+    fn preemption_bind(
+        &self,
+        h: &kf_abi::view::RpcControlReq,
+        params: &[u8],
+    ) -> Result<ChanStatement, (u32, String)> {
+        use kf_abi::{generated::matrix, matrix::Resolved};
+        let invalid = |why: String| (NV_ERR_INVALID_ARGUMENT, why);
+        let l = Resolved::of(
+            &matrix::NV2080_CTRL_GR_CTXSW_PREEMPTION_BIND_PARAMS,
+            self.abi.driver_version(),
+        )
+        .map_err(|e| {
+            (
+                NV_ERR_NOT_SUPPORTED,
+                format!("PREEMPTION_BIND layout: {e:?}"),
+            )
+        })?;
+        if params.len() != l.size() {
+            return Err(invalid(format!(
+                "PREEMPTION_BIND params are {} bytes, not {}",
+                params.len(),
+                l.size()
+            )));
+        }
+        let field = |path: &'static str| {
+            l.need(path).map_err(|e| {
+                (
+                    NV_ERR_NOT_SUPPORTED,
+                    format!("PREEMPTION_BIND layout: {e:?}"),
+                )
+            })
+        };
+        let word = |at: usize| {
+            u32::from_le_bytes([params[at], params[at + 1], params[at + 2], params[at + 3]])
+        };
+        let route = field("grRouteInfo")?;
+        if params[route.off()..route.off() + route.bytes().unwrap_or(0)]
+            .iter()
+            .any(|b| *b != 0)
+        {
+            return Err(invalid(
+                "PREEMPTION_BIND with a grRouteInfo (MIG routing) is not served".into(),
+            ));
+        }
+        let client = word(field("hClient")?.off());
+        if client != h.client {
+            return Err((
+                NV_ERR_INSUFFICIENT_PERMISSIONS,
+                format!(
+                    "PREEMPTION_BIND names client {client:#x} from client {:#x}",
+                    h.client
+                ),
+            ));
+        }
+        let slots = field("vMemPtrs")?;
+        let (elem, count) = slots
+            .array()
+            .filter(|(e, n)| *e == 8 && *n <= PREEMPT_BUFFERS)
+            .ok_or_else(|| {
+                (
+                    NV_ERR_NOT_SUPPORTED,
+                    format!(
+                        "PREEMPTION_BIND vMemPtrs {slots:?} is not up to {PREEMPT_BUFFERS} NvU64"
+                    ),
+                )
+            })?;
+        let mut buffers = [0u64; PREEMPT_BUFFERS];
+        for (i, b) in buffers.iter_mut().take(count).enumerate() {
+            let at = slots.off() + i * elem;
+            *b = u64::from_le_bytes(params[at..at + 8].try_into().expect("8 bytes"));
+        }
+        Ok(ChanStatement::PreemptionBind {
+            client,
+            channel: word(field("hChannel")?.off()),
+            flags: word(field("flags")?.off()),
+            buffers,
+            count: count as u8,
+            gfxp: word(field("gfxpPreemptMode")?.off()),
+            cilp: word(field("cilpPreemptMode")?.off()),
+        })
+    }
+
     fn set_sched_policy(&mut self, cmd: &RpcCommand, h: &kf_abi::view::RpcControlReq) -> Reply {
         let p = (h.params_size as usize == SCHED_POLICY_PARAMS_SIZE)
             .then(|| {
@@ -3994,6 +4120,120 @@ mod tests {
         );
         // A channel the plane does not own (a Translated/kernel one): declined.
         assert!(link.respond(&ctl(c, &bind(c, 0xdead_0001, 0, 2))).is_none());
+    }
+
+    /// `GR_CTXSW_PREEMPTION_BIND` reaches the plane decoded at the guest layout (every buffer
+    /// slot, the flags and modes); another client's channel, a `grRouteInfo` or a wrong size is
+    /// refused before the plane is asked; a channel the plane does not own is declined.
+    #[test]
+    fn preemption_bind_is_carried_and_a_foreign_client_route_or_size_is_refused() {
+        use kf_abi::{generated::matrix, matrix::Resolved};
+        use std::sync::{Arc, Mutex};
+        let abi = *kf_abi::versions::table_for(kf_abi::versions::BENCH_DRIVER).expect("bench");
+        let l = Resolved::of(
+            &matrix::NV2080_CTRL_GR_CTXSW_PREEMPTION_BIND_PARAMS,
+            abi.driver_version(),
+        )
+        .expect("layout");
+        let seen: Arc<Mutex<Vec<ChanStatement>>> = Arc::default();
+        let s2 = seen.clone();
+        let sink: ChanSink = Arc::new(move |st| {
+            s2.lock().unwrap().push(st);
+            match st {
+                ChanStatement::PreemptionBind {
+                    channel: 0xbeef_0200,
+                    ..
+                } => ChanAnswer::Done,
+                _ => ChanAnswer::NotOurs,
+            }
+        });
+        let mut link = ChannelPolicy::new(abi, kf_abi::GuestOs::Linux, sink);
+        let ctl = |client: u32, p: &[u8]| {
+            let mut b = vec![0u8; 40];
+            b[0..4].copy_from_slice(&client.to_le_bytes());
+            b[4..8].copy_from_slice(&0xbeef_0004u32.to_le_bytes());
+            b[8..12].copy_from_slice(&GR_CTXSW_PREEMPTION_BIND.to_le_bytes());
+            b[16..20].copy_from_slice(&(p.len() as u32).to_le_bytes());
+            b.extend_from_slice(p);
+            RpcCommand {
+                function: RpcFunction::RmControl,
+                code: 76,
+                sequence: 1,
+                payload: b,
+                elements: 1,
+                delivered: Vec::new(),
+            }
+        };
+        let (elem, count) = l
+            .need("vMemPtrs")
+            .expect("vMemPtrs")
+            .array()
+            .expect("array");
+        let va = |i: usize| 0x1_0000_0000 + (i as u64) * 0x20_0000;
+        let bind = |client: u32, channel: u32, route: u32| {
+            let mut p = vec![0u8; l.size()];
+            let put = |p: &mut [u8], path: &'static str, v: u32| {
+                let at = l.need(path).expect(path).off();
+                p[at..at + 4].copy_from_slice(&v.to_le_bytes());
+            };
+            put(&mut p, "flags", 3);
+            put(&mut p, "hClient", client);
+            put(&mut p, "hChannel", channel);
+            put(&mut p, "gfxpPreemptMode", 2);
+            put(&mut p, "cilpPreemptMode", 2);
+            put(&mut p, "grRouteInfo.flags", route);
+            let at = l.need("vMemPtrs").expect("vMemPtrs").off();
+            for i in 0..count {
+                p[at + i * elem..at + (i + 1) * elem].copy_from_slice(&va(i).to_le_bytes());
+            }
+            p
+        };
+        let c = 0xc1d0_015c;
+        let r = link
+            .respond(&ctl(c, &bind(c, 0xbeef_0200, 0)))
+            .expect("answered");
+        assert_eq!(r.rpc_result, NV_OK);
+        let mut buffers = [0u64; PREEMPT_BUFFERS];
+        for (i, b) in buffers.iter_mut().take(count).enumerate() {
+            *b = va(i);
+        }
+        assert_eq!(
+            seen.lock().unwrap().last().copied(),
+            Some(ChanStatement::PreemptionBind {
+                client: c,
+                channel: 0xbeef_0200,
+                flags: 3,
+                buffers,
+                count: count as u8,
+                gfxp: 2,
+                cilp: 2
+            })
+        );
+        let n = seen.lock().unwrap().len();
+        assert_eq!(
+            link.respond(&ctl(c, &bind(0xc1d0_0999, 0xbeef_0200, 0)))
+                .expect("refused")
+                .rpc_result,
+            NV_ERR_INSUFFICIENT_PERMISSIONS
+        );
+        assert_eq!(
+            link.respond(&ctl(c, &bind(c, 0xbeef_0200, 1)))
+                .expect("refused")
+                .rpc_result,
+            NV_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            link.respond(&ctl(c, &bind(c, 0xbeef_0200, 0)[..l.size() - 8]))
+                .expect("refused")
+                .rpc_result,
+            NV_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            n,
+            "a refused bind never reaches the plane"
+        );
+        assert!(link.respond(&ctl(c, &bind(c, 0xdead_0002, 0))).is_none());
     }
 
     /// ★ v3-gfx: a VA space `DUP_OBJECT`'d into another client resolves to its ORIGINAL (the

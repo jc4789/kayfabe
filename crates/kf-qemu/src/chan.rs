@@ -3909,6 +3909,54 @@ impl ChanPlane {
                     }),
                 )
             }
+            ChanStatement::PreemptionBind {
+                client,
+                channel,
+                flags,
+                buffers,
+                count,
+                gfxp,
+                cilp,
+            } => {
+                // The guest's channel, or its TSG — GR twins only (the buffers are GR context
+                // state), one bind per HOST group, naming the host twin the way the guest named its
+                // own (its channel, or its group). Passthrough twins only: their VA space is the
+                // guest channel's (VA identity), so the guest's buffer VAs are the twin's.
+                let twins: Vec<(kf_host::Channel, bool)> = {
+                    let mut out: Vec<(kf_host::Channel, bool)> = self
+                        .pt
+                        .lock()
+                        .map(|m| {
+                            m.iter()
+                                .filter(|(k, v)| {
+                                    k.0 == client
+                                        && (k.1 == channel || v.tsg == Some(channel))
+                                        && v.engine == kf_abi::submit::ENGINE_TYPE_GRAPHICS
+                                })
+                                .map(|(k, v)| (v.chan, k.1 != channel))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    out.sort_by_key(|(c, _)| c.tsg);
+                    out.dedup_by_key(|(c, _)| c.tsg);
+                    out
+                };
+                if twins.is_empty() {
+                    return ChanAnswer::NotOurs;
+                }
+                let used = usize::from(count);
+                self.defer(
+                    "preemption bind",
+                    Box::new(move |me: &ChanPlane| {
+                        for (c, group) in &twins {
+                            me.rm
+                                .preemption_bind(*c, *group, flags, &buffers[..used], gfxp, cilp)
+                                .map_err(|e| (NV_ERR_NOT_SUPPORTED, format!("twin host {:#x} PREEMPTION_BIND flags={flags:#x} gfxp={gfxp} cilp={cilp}: {e:?}", c.token)))?;
+                        }
+                        Ok(format!("{client:#x}:{channel:#x} PREEMPTION_BIND flags={flags:#x} gfxp={gfxp} cilp={cilp} buffers={:x?} on {} host group(s)", &buffers[..used], twins.len()))
+                    }),
+                )
+            }
             ChanStatement::ZcullBind {
                 client,
                 channel,

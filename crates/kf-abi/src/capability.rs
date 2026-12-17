@@ -786,6 +786,10 @@ pub(crate) static CONTROLS_SHARED: &[ControlEntry] = &[
     ControlEntry { cmd: 0x20801206, name: "NV2080_CTRL_CMD_GR_GET_ZCULL_INFO", origin: Origin::Nvproxy },
     ControlEntry { cmd: 0x20801208, name: "NV2080_CTRL_CMD_GR_CTXSW_ZCULL_BIND", origin: Origin::Nvproxy },
     ControlEntry { cmd: 0x20801210, name: "NV2080_CTRL_CMD_GR_SET_CTXSW_PREEMPTION_MODE", origin: Origin::Nvproxy },
+    // `ROUTE_TO_PHYSICAL | NON_PRIVILEGED` (export flags 0x10248, `g_subdevice_nvoc.c`): a guest's
+    // user-mode Vulkan driver asks its CPU-RM, which RPCs it to the GSP (us) — never an ioctl nvproxy
+    // gated. Served as a host-authored bind on the VM's own passthrough twin (`kf_rm::chanlink`).
+    ControlEntry { cmd: 0x20801211, name: "NV2080_CTRL_CMD_GR_CTXSW_PREEMPTION_BIND", origin: Origin::Mode2Rpc },
     ControlEntry { cmd: 0x20801218, name: "NV2080_CTRL_CMD_GR_GET_CTX_BUFFER_SIZE", origin: Origin::Nvproxy },
     ControlEntry { cmd: 0x20801219, name: "NV2080_CTRL_CMD_GR_GET_CTX_BUFFER_INFO", origin: Origin::Mode2Rpc },
     ControlEntry { cmd: 0x2080121b, name: "NV2080_CTRL_CMD_GR_GET_GLOBAL_SM_ORDER", origin: Origin::Nvproxy },
@@ -2531,14 +2535,14 @@ mod tests {
             (
                 "535.104.05",
                 (535, 104, 5),
-                156,
+                157,
                 74,
                 &["NVC36F_CTRL_GET_CLASS_ENGINEID"],
             ),
             (
                 "545.23.06",
                 (545, 23, 6),
-                158,
+                159,
                 74,
                 &[
                     "NV0000_CTRL_CMD_GPU_GET_ACTIVE_DEVICE_IDS",
@@ -2549,7 +2553,7 @@ mod tests {
             (
                 "550.54.04",
                 (550, 54, 4),
-                162,
+                163,
                 78,
                 &[
                     "NV0000_CTRL_CMD_GPU_ASYNC_ATTACH_ID",
@@ -2564,7 +2568,7 @@ mod tests {
             (
                 "550.90.07",
                 (550, 90, 7),
-                163,
+                164,
                 78,
                 &[
                     "NV0000_CTRL_CMD_GPU_ASYNC_ATTACH_ID",
@@ -2580,7 +2584,7 @@ mod tests {
             (
                 "555.42.02",
                 (555, 42, 2),
-                162,
+                163,
                 78,
                 &[
                     "NV0000_CTRL_CMD_GPU_ASYNC_ATTACH_ID",
@@ -2595,7 +2599,7 @@ mod tests {
             (
                 "560.28.03",
                 (560, 28, 3),
-                163,
+                164,
                 86,
                 &[
                     "NV0000_CTRL_CMD_GPU_ASYNC_ATTACH_ID",
@@ -2611,7 +2615,7 @@ mod tests {
             (
                 "570.86.15",
                 (570, 86, 15),
-                165,
+                166,
                 92,
                 &[
                     "NV0000_CTRL_CMD_GPU_ASYNC_ATTACH_ID",
@@ -2629,7 +2633,7 @@ mod tests {
             (
                 "575.51.02",
                 (575, 51, 2),
-                166,
+                167,
                 92,
                 &[
                     "NV0000_CTRL_CMD_GPU_ASYNC_ATTACH_ID",
@@ -2648,7 +2652,7 @@ mod tests {
             (
                 "580.65.06",
                 (580, 65, 6),
-                170,
+                171,
                 94,
                 &[
                     "NV0000_CTRL_CMD_GPU_ASYNC_ATTACH_ID",
@@ -2671,7 +2675,7 @@ mod tests {
             (
                 "610.43.02",
                 (610, 43, 2),
-                170,
+                171,
                 94,
                 &[
                     "NV0000_CTRL_CMD_GPU_ASYNC_ATTACH_ID",
@@ -2699,6 +2703,7 @@ mod tests {
         );
         for (label, (a, b, c), n_ctl, n_cls, own) in want {
             let t = at(*a, *b, *c);
+            // +1 every boundary on 2026-12-17: GR_CTXSW_PREEMPTION_BIND (SHARED, `Mode2Rpc`).
             assert_eq!(t.all_controls().count(), *n_ctl, "{label} controls");
             // ★ +18 on 2026-09-27 (v3-display): the display classes joined the SHARED floor, so
             // every boundary's class count moves by the same 18.
@@ -3380,7 +3385,7 @@ mod tests {
         // ⚠ The number the reader will expect to see move is `0x00801909`'s, and it does
         // not: that id was already admitted and **cannot be served** (not
         // `ROUTE_TO_PHYSICAL`). See `submit::PERF_CUDA_LIMIT_THE_ID_THAT_ARRIVES`.
-        assert_eq!(bench().all_controls().count(), 170, "controls"); // +1 v3-promote: GPU_EVICT_CTX; +4 §U: the 5080 controls
+        assert_eq!(bench().all_controls().count(), 171, "controls"); // +1 v3-promote: GPU_EVICT_CTX; +4 §U: the 5080 controls; +1 2026-12-17: GR_CTXSW_PREEMPTION_BIND (SHARED)
         // ★ +18 on 2026-09-27 (v3-display): the display classes the guest's KERNEL allocates and
         // RPCs to us (`NVC372_DISPLAY_SW`, the C57x/C67x/C77x/CA7x display objects and their
         // core/window/window-immediate/cursor channels). SHARED, so every boundary moves by 18.
@@ -3430,7 +3435,9 @@ mod tests {
         // unbind counterpart of `GPU_PROMOTE_CTX` (see its row).
         // ★ 10 → 14 on 2026-10-07 (OWNER_RULINGS §U): the four class-5080 controls — the guest's
         // CPU-RM RPCs `_DEFERRED_API`, `_REMOVE_API` and `_INTERNAL` (ROUTE_TO_PHYSICAL).
-        assert_eq!(n(Origin::Mode2Rpc), 14);
+        // ★ 14 → 15 on 2026-12-17: `NV2080_CTRL_CMD_GR_CTXSW_PREEMPTION_BIND` (`ROUTE_TO_PHYSICAL`; a
+        // guest Vulkan driver binds its GFXP/CILP buffers on every graphics channel).
+        assert_eq!(n(Origin::Mode2Rpc), 15);
         assert_eq!(n(Origin::Empirical), 5);
         // ★ 148 → 149 on 2026-08-14 (w292): `0x83de0309` came back to the allowlist with
         // its ORIGINAL provenance. It really is an nvproxy row — gVisor permits it because

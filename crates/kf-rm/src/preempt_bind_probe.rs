@@ -1,5 +1,12 @@
 //! ⚠⚠ **PROBE — default off (`KF3_PREEMPT_BIND_PROBE=1`), never a shipped behaviour.**
 //!
+//! **SUPERSEDED 2026-12-17 for passthrough twins:** the channel plane serves
+//! `GR_CTXSW_PREEMPTION_BIND` as a host-authored bind on the VM's own GR twin (`kf_rm::chanlink`
+//! `ChanStatement::PreemptionBind`, `kf_host::HostRm::preemption_bind`): our client, the twin's
+//! channel or group, the guest's buffer VAs in the twin's VA-identical space, host RM validating
+//! them. `[measured kayfabe 2026-12-17]` a Nocturne guest's NVK bind of five buffers on its graphics
+//! channel group was accepted by host 620.85.02. The probe below still answers without binding.
+//!
 //! 2026-10-08 (Windows 580.88, H-preempt-bind): `[measured, run53 at 80169b57, 2026-10-08]` every
 //! failed D3D device creation ends with two `NV2080_CTRL_CMD_GR_CTXSW_PREEMPTION_BIND`
 //! (`0x20801211`, 112-byte params at 580.x) RmControl RPCs, both refused `0x56`, and then the Free

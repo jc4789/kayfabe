@@ -1826,6 +1826,68 @@ impl HostRm {
         self.raw_control(self.subdevice, 0x2080_1208, &mut p)
     }
 
+    /// `NV2080_CTRL_CMD_GR_CTXSW_PREEMPTION_BIND` on our subdevice — params WE author at the bench
+    /// layout (carried to the host's by [`HostRm::raw_control`]): our client, the twin's channel
+    /// (`group` = its group, for a guest that named its TSG), the guest's GFXP/CILP context-switch
+    /// buffer VAs (the twin's VA space is the guest channel's, VA-identical, as for
+    /// [`Self::zcull_bind`]), the guest's flags and modes, and no route (one GR, no MIG). Host RM
+    /// validates the buffers against the twin's own VA space and the modes; the bind touches only
+    /// the twin's GR context (`ctrl2080gr.h:913-929`, `NON_PRIVILEGED`).
+    ///
+    /// # Errors
+    /// The host's status; [`RmError`] when the bench layout lacks a field or holds fewer buffer
+    /// slots than `buffers`.
+    pub fn preemption_bind(
+        &self,
+        chan: Channel,
+        group: bool,
+        flags: u32,
+        buffers: &[u64],
+        gfxp: u32,
+        cilp: u32,
+    ) -> Result<(), RmError> {
+        use kf_abi::{generated::matrix, matrix::Resolved};
+        let refused = |what: &str| {
+            eprintln!(
+                "kf-host: HOST-ABI REFUSED control 0x20801211 (PREEMPTION_BIND) at the bench layout: {what}"
+            );
+            RmError::Other(crate::HOST_ABI_REFUSED)
+        };
+        let l = Resolved::of(
+            &matrix::NV2080_CTRL_GR_CTXSW_PREEMPTION_BIND_PARAMS,
+            kf_abi::versions::BENCH_DRIVER,
+        )
+        .map_err(|e| refused(&format!("{e:?}")))?;
+        let field = |path: &'static str| l.need(path).map_err(|e| refused(&format!("{e:?}")));
+        let mut p = vec![0u8; l.size()];
+        let put32 =
+            |p: &mut [u8], at: usize, v: u32| p[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        put32(&mut p, field("flags")?.off(), flags);
+        put32(&mut p, field("hClient")?.off(), self.client.raw());
+        put32(
+            &mut p,
+            field("hChannel")?.off(),
+            if group { chan.tsg } else { chan.chan },
+        );
+        put32(&mut p, field("gfxpPreemptMode")?.off(), gfxp);
+        put32(&mut p, field("cilpPreemptMode")?.off(), cilp);
+        let slots = field("vMemPtrs")?;
+        let (elem, count) = slots
+            .array()
+            .ok_or_else(|| refused("vMemPtrs is not an array"))?;
+        if elem != 8 || buffers.len() > count {
+            return Err(refused(&format!(
+                "{} buffers for {count} slots of {elem} bytes",
+                buffers.len()
+            )));
+        }
+        for (i, va) in buffers.iter().enumerate() {
+            let at = slots.off() + i * elem;
+            p[at..at + 8].copy_from_slice(&va.to_le_bytes());
+        }
+        self.raw_control(self.subdevice, 0x2080_1211, &mut p)
+    }
+
     /// ★ w827: `NVA06C_CTRL_CMD_SET_TIMESLICE` on `chan`'s group (`ctrla06c.h:146-152`) — host RM
     /// rounds to what the hardware supports and refuses what it does not.
     ///
